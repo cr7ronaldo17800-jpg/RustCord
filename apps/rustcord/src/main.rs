@@ -46,6 +46,7 @@ mod dates;
 mod decompress;
 mod bad_domains;
 mod deep_links;
+mod dpdfnet_download;
 mod safe_mode;
 mod demo;
 mod desktop_icon;

@@ -41,6 +41,10 @@ nnnoiseless = { version = "=0.5.2", default-features = false }
 # RustCord: "Deep Noise Suppression" (DeepFilterNet3 via tract, pure Rust, MIT OR Apache-2.0).
 # No hardcoded AVX2: tract uses portable code and runtime CPU feature detection.
 deep-filter-rt = "0.2.1"
+# RustCord: "DPDFNet 48 kHz HR" (Ceva-IP/DPDFNet, Apache-2.0) via ONNX Runtime dynamic
+# loading (no static CRT conflict) + rustfft. No hardcoded AVX2 flags anywhere.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-18", "load-dynamic"] }
+rustfft = "6"
 ndarray = "0.17"
 # SHA-256 verification for cached/custom DeepFilterNet3 model files (already in Cargo.lock).
 sha2 = "0.10"

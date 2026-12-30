@@ -42,10 +42,17 @@ const TRIM_ALWAYS: usize = 12;
 /// The running call's processed microphone level (dBFS as f32 bits), for the in-call
 /// "Input Level" meter. -100 while no call captures (muted, closed or not in a call).
 static CALL_INPUT_LEVEL: AtomicU32 = AtomicU32::new(0xC2C8_0000); // -100.0f32
+/// The running call's raw unprocessed microphone level (dBFS as f32 bits).
+static CALL_RAW_INPUT_LEVEL: AtomicU32 = AtomicU32::new(0xC2C8_0000); // -100.0f32
 
 /// The running call's microphone level after processing, in dBFS (-100 when silent).
 pub fn call_input_level_db() -> f32 {
     f32::from_bits(CALL_INPUT_LEVEL.load(Ordering::Relaxed))
+}
+
+/// The running call's raw microphone level before processing, in dBFS (-100 when silent).
+pub fn call_raw_input_level_db() -> f32 {
+    f32::from_bits(CALL_RAW_INPUT_LEVEL.load(Ordering::Relaxed))
 }
 
 /// Why the running call has no microphone (a `MicrophoneProblem`), 0 while it has one.
@@ -90,6 +97,8 @@ pub(crate) struct Gate {
     playback_generation: AtomicU64,
     /// Discard queued microphone frames and restart the send gate on the worker.
     flush: AtomicBool,
+    /// Mic test: raw microphone level before processing (dBFS as f32 bits).
+    raw_level: AtomicU32,
     /// Mic test: processed microphone level (dBFS as f32 bits), and how often it was read.
     level: AtomicU32,
     level_reads: AtomicU64,
@@ -116,6 +125,7 @@ impl Default for Gate {
             capture_generation: AtomicU64::new(0),
             playback_generation: AtomicU64::new(0),
             flush: AtomicBool::new(false),
+            raw_level: AtomicU32::new((-100.0f32).to_bits()),
             level: AtomicU32::new((-100.0f32).to_bits()),
             level_reads: AtomicU64::new(0),
             microphone: None,
@@ -245,6 +255,10 @@ impl Audio {
     pub fn test_level(&self) -> f32 {
         self.gate.level_reads.fetch_add(1, Ordering::AcqRel);
         f32::from_bits(self.gate.level.load(Ordering::Acquire))
+    }
+    /// Mic test raw unprocessed input level in dBFS.
+    pub fn test_raw_level(&self) -> f32 {
+        f32::from_bits(self.gate.raw_level.load(Ordering::Relaxed))
     }
     pub fn running(&self) -> bool {
         !self.gate.stopped.load(Ordering::Acquire)
@@ -571,8 +585,10 @@ fn worker(
             }
         }
         if active.input_stream.is_none() || (!loopback && !gate.capture()) {
+            gate.raw_level.store((-100.0f32).to_bits(), Ordering::Relaxed);
             gate.level.store((-100.0f32).to_bits(), Ordering::Release);
             if !loopback {
+                CALL_RAW_INPUT_LEVEL.store((-100.0f32).to_bits(), Ordering::Relaxed);
                 CALL_INPUT_LEVEL.store((-100.0f32).to_bits(), Ordering::Relaxed);
             }
         }
@@ -635,6 +651,13 @@ fn worker(
                 active.send_gate.forget();
                 continue;
             }
+            // Measure raw mic level before processing for live Input vs Output dB meters.
+            let raw_frame = frame;
+            let raw_db = crate::activity::level_db(&raw_frame).max(-100.0);
+            gate.raw_level.store(raw_db.to_bits(), Ordering::Relaxed);
+            if !loopback {
+                CALL_RAW_INPUT_LEVEL.store(raw_db.to_bits(), Ordering::Relaxed);
+            }
             // The sensitivity and meters judge the microphone's own level, not the gain
             // control's: raised room noise must not open the gate.
             let raised = processing.apply(&mut frame);
@@ -649,6 +672,14 @@ fn worker(
             gate.level.store(level.to_bits(), Ordering::Release);
             if !loopback {
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
+            }
+            // Live A/B Mic Test bypass: keep `processing` warm above so toggling Raw <->
+            // Processed is instant with live Input vs Output meters, but play the raw mic.
+            if loopback && crate::voice_cleanup::raw_mic_bypass() {
+                let mut out = raw_frame;
+                crate::settings::scale(&mut out, speaker);
+                let _ = active.output.push(both(&out));
+                continue;
             }
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
             let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };

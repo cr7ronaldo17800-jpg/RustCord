@@ -4647,26 +4647,73 @@ impl RustCord {
         }
         note(ui, t, "How loud people in calls are until you change their own User Volume.");
 
-        // Mic test: your voice as others get it (processing and send gate
-        // applied), played back on the speaker above.
+        // Mic test: your voice as others get it (or raw mic for live A/B comparison),
+        // with dual Input vs Output dB level meters.
         ui.add_space(22.0);
         let testing = self.voice_ui.mic_testing();
         let auto = self.voice_ui.prefs.auto_sensitivity_on();
-        // The microphone's level right now: the mic test's, or the call's.
-        let mut live = if self.voice.as_ref().is_some_and(|v| v.connected) && !self.self_mute && !self.self_deaf { voice::call_input_level_db() } else { -100.0 };
+        let in_call = self.voice.as_ref().is_some_and(|v| v.connected) && !self.self_mute && !self.self_deaf;
+        let mut live = if in_call { voice::call_input_level_db() } else { -100.0 };
+        let live_raw = if in_call { voice::call_raw_input_level_db() } else { -100.0 };
+        let dt = ui.input(|i| i.stable_dt);
+        let meter = self.voice_ui.test_meter(dt);
+        let raw_meter = self.voice_ui.test_raw_meter(dt);
+        let raw_mode = voice::raw_mic_bypass();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.spacing_mut().item_spacing.x = 10.0;
             let b = primary_button(ui, t, if testing { "Stop Testing" } else { "Mic Test" });
             if b.clicked() {
                 self.voice_ui.toggle_mic_test();
             }
-            let meter = self.voice_ui.test_meter(ui.input(|i| i.stable_dt));
-            mic_meter(ui, if testing { meter } else { -100.0 }, self.voice_ui.prefs.meter_mark(), ui.available_width());
-            if testing {
-                live = meter;
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            for (is_raw, label) in [(false, "Processed"), (true, "Raw Mic")] {
+                let selected = raw_mode == is_raw;
+                let btn = if selected {
+                    super::button::Button::primary(label)
+                } else {
+                    super::button::Button::secondary(label)
+                }
+                .size(super::button::Size::Sm)
+                .show(ui, t);
+                if btn.clicked() && !selected {
+                    voice::set_raw_mic_bypass(is_raw);
+                }
             }
+            ui.label(
+                RichText::new(if raw_mode {
+                    "Listening to raw unprocessed microphone"
+                } else {
+                    "Listening to processed output"
+                })
+                .size(12.0)
+                .color(if raw_mode { Color32::from_rgb(0xF0, 0xB2, 0x32) } else { t.text_muted }),
+            );
         });
+        ui.add_space(6.0);
+        let shown_raw = if testing { raw_meter } else { live_raw };
+        let shown_out = if testing { meter } else { live };
+        let meter_w = (ui.available_width() - 165.0).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(vec2(92.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Input (Raw)").size(12.0).color(t.text_muted));
+            });
+            mic_meter(ui, shown_raw, -100.0, meter_w);
+            ui.label(RichText::new(format!("{shown_raw:.0} dB")).monospace().size(12.0).color(t.text_normal));
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(vec2(92.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Output").size(12.0).color(t.header_secondary));
+            });
+            mic_meter(ui, shown_out, self.voice_ui.prefs.meter_mark(), meter_w);
+            ui.label(RichText::new(format!("{shown_out:.0} dB")).monospace().size(12.0).color(t.header_primary));
+        });
+        if testing {
+            live = meter;
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        } else if in_call {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+        }
         ui.add_space(6.0);
         match self.voice_ui.mic_test.as_ref().and_then(|m| m.problem()) {
             Some(problem) => ui.label(RichText::new(super::mic_notice::test_text(problem)).size(13.0).color(t.danger)),
@@ -4753,41 +4800,44 @@ impl RustCord {
             self.voice_ui.changed();
         }
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+        subheading(ui, t, "AI Voice Cleanup Pipeline");
         let ns_mode = self.voice_ui.prefs.effective_noise_suppression();
-        let dfn_on = ns_mode == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression;
-        if let Some(v) = toggle_row(
-            ui,
-            t,
-            "Deep Noise Suppression (DeepFilterNet3)",
-            "Krisp-grade pure-Rust AI noise suppression at 48 kHz. Runs locally with no telemetry and falls back to RNNoise if unavailable.",
-            dfn_on,
-        ) {
-            let next = if v {
-                crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression
-            } else {
-                crate::voice_call::NoiseSuppressionMode::VoiceIsolation
-            };
-            self.voice_ui.prefs.set_noise_suppression_mode(next);
-            self.voice_ui.changed();
-            self.apply_audio_plugins();
+        let status = voice::voice_cleanup_status();
+        let badge_color = match &status {
+            voice::VoiceCleanupState::Active { .. } => crate::voice_call::VOICE_GREEN,
+            voice::VoiceCleanupState::Error(_) => t.danger,
+            voice::VoiceCleanupState::Downloading { .. }
+            | voice::VoiceCleanupState::Loading { .. }
+            | voice::VoiceCleanupState::AutoSwitched { .. }
+            | voice::VoiceCleanupState::Fallback { .. } => Color32::from_rgb(0xF0, 0xB2, 0x32),
+            voice::VoiceCleanupState::Idle => t.text_muted,
+        };
+        let badge_text = if ns_mode == crate::voice_call::NoiseSuppressionMode::Off {
+            "Off — unprocessed microphone".to_string()
+        } else {
+            status.badge_text()
+        };
+        egui::Frame::none()
+            .fill(t.bg_secondary)
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(badge_text).size(12.5).strong().color(badge_color));
+            });
+        if matches!(status, voice::VoiceCleanupState::Downloading { .. } | voice::VoiceCleanupState::Loading { .. }) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if dfn_on {
-            let status_text = match voice::deep_filter_status() {
-                voice::DeepFilterStatus::Loading => "DeepFilterNet3 is loading off the audio thread (RNNoise fallback active)…",
-                voice::DeepFilterStatus::Fallback => "DeepFilterNet3 unavailable; running RNNoise fallback.",
-                voice::DeepFilterStatus::Active => "DeepFilterNet3 active (RNNoise and WebRTC NS bypassed).",
-                voice::DeepFilterStatus::Idle => "DeepFilterNet3 ready for the next call or mic test.",
-            };
-            note(ui, t, status_text);
-        }
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
             for (mode, label) in [
-                (crate::voice_call::NoiseSuppressionMode::Off, "Off"),
-                (crate::voice_call::NoiseSuppressionMode::Standard, "Standard (WebRTC)"),
-                (crate::voice_call::NoiseSuppressionMode::VoiceIsolation, "Voice Isolation (RNNoise)"),
+                (crate::voice_call::NoiseSuppressionMode::DpdfNet8, "DPDFNet-8 Ultra"),
+                (crate::voice_call::NoiseSuppressionMode::DpdfNet2, "DPDFNet-2 Balanced"),
                 (crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression, "DeepFilterNet3"),
+                (crate::voice_call::NoiseSuppressionMode::VoiceIsolation, "RNNoise"),
+                (crate::voice_call::NoiseSuppressionMode::Standard, "Standard (WebRTC)"),
+                (crate::voice_call::NoiseSuppressionMode::Off, "Off"),
             ] {
                 let selected = ns_mode == mode;
                 let btn = if selected {
@@ -4800,10 +4850,84 @@ impl RustCord {
                 if btn.clicked() && !selected {
                     self.voice_ui.prefs.set_noise_suppression_mode(mode);
                     self.voice_ui.changed();
+                    if let Some(eng) = mode.to_plugin_engine() {
+                        if let Some(idx) = self.rencord.entries().iter().position(|e| e.meta.id == rencord::plugins::deep_noise_suppression::ID) {
+                            self.rencord.set_setting(idx, "engine", rencord::SettingValue::Text(eng.to_string()));
+                        }
+                    }
                     self.apply_audio_plugins();
                 }
             }
         });
+        ui.add_space(6.0);
+        note(ui, t, "DPDFNet-8/2 (48 kHz HR, Ceva-IP Apache-2.0) auto-download SHA-256 verified weights and ONNX Runtime on first use. Runs 80 Hz HPF -> AI Denoiser -> 20 ms Lookahead Pause Gate -> optional Studio Polish, strictly before Soundboard.");
+
+        let mut cleanup = voice::voice_cleanup();
+        let mut cleanup_changed = false;
+        let plugin_idx = self.rencord.entries().iter().position(|e| e.meta.id == rencord::plugins::deep_noise_suppression::ID);
+        let mut wet_pct = cleanup.wet_dry * 100.0;
+        ui.add_space(6.0);
+        field_label(ui, t, "Suppression Strength (Wet / Dry)");
+        let sw = ui.available_width().min(360.0);
+        if ui.add_sized([sw, 22.0], egui::Slider::new(&mut wet_pct, 0.0..=100.0).suffix("%").fixed_decimals(0)).changed() {
+            cleanup.wet_dry = (wet_pct / 100.0).clamp(0.0, 1.0);
+            cleanup_changed = true;
+            if let Some(idx) = plugin_idx {
+                self.rencord.set_setting(idx, "wetDryPercent", rencord::SettingValue::Number(f64::from(wet_pct.round())));
+            }
+        }
+        ui.add_space(4.0);
+        field_label(ui, t, "Stay on My Voice (Far-Voice & Pause Gate)");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (preset, key) in [
+                (voice::PauseGateMode::Off, "off"),
+                (voice::PauseGateMode::Gentle, "gentle"),
+                (voice::PauseGateMode::Strong, "strong"),
+            ] {
+                let selected = cleanup.pause_gate == preset;
+                let btn = if selected {
+                    super::button::Button::primary(preset.label())
+                } else {
+                    super::button::Button::secondary(preset.label())
+                }
+                .size(super::button::Size::Sm)
+                .show(ui, t);
+                if btn.clicked() && !selected {
+                    cleanup.pause_gate = preset;
+                    cleanup_changed = true;
+                    if let Some(idx) = plugin_idx {
+                        self.rencord.set_setting(idx, "pauseGate", rencord::SettingValue::Text(key.to_string()));
+                    }
+                }
+            }
+        });
+        if cleanup.pause_gate != voice::PauseGateMode::Off {
+            let mut db = cleanup.far_voice_threshold_db;
+            if ui.add_sized([sw, 22.0], egui::Slider::new(&mut db, -65.0..=-15.0).text("Far-Voice Threshold").suffix(" dBFS").fixed_decimals(0)).changed() {
+                cleanup.far_voice_threshold_db = db.clamp(-65.0, -15.0);
+                cleanup_changed = true;
+                if let Some(idx) = plugin_idx {
+                    self.rencord.set_setting(idx, "farVoiceDb", rencord::SettingValue::Number(f64::from(db.round())));
+                }
+            }
+        }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Studio Voice Polish",
+            "Broadcast warmth EQ (+1.5 dB @ 120 Hz, -2 dB @ 250 Hz, +2 dB @ 3.2 kHz) and gentle 3:1 soft-knee vocal compressor.",
+            cleanup.studio_polish,
+        ) {
+            cleanup.studio_polish = v;
+            cleanup_changed = true;
+            if let Some(idx) = plugin_idx {
+                self.rencord.set_setting(idx, "studioPolish", rencord::SettingValue::Bool(v));
+            }
+        }
+        if cleanup_changed {
+            voice::set_voice_cleanup(&cleanup);
+        }
         subheading(ui, t, "Input Mode");
         let ptt = self.voice_ui.prefs.push_to_talk;
         let activity = if open_mic { "Your microphone stays open: everything it picks up is sent." } else if auto { "RustCord sends while it hears you speak." } else { "RustCord sends while you speak, above the Input Sensitivity level." };

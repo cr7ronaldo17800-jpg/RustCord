@@ -14,7 +14,7 @@ use std::sync::{
 };
 
 /// Noise-suppression backend for the microphone (applied after AEC and AGC, before
-/// the send gate and post-DSP soundboard injector).
+/// the lookahead pause gate, studio polish, send gate, and post-DSP soundboard injector).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NoiseSuppressionBackend {
     /// No noise suppression ("Studio" / bypassed).
@@ -27,6 +27,11 @@ pub enum NoiseSuppressionBackend {
     /// Pure-Rust DeepFilterNet3 (`deep-filter-rt` / `tract`), falling back
     /// automatically to `nnnoiseless` if model loading or inference fails.
     DeepNoiseSuppression,
+    /// DPDFNet-8 48 kHz High-Resolution (`dpdfnet8_48khz_hr.onnx` via `ort`).
+    /// Auto-downshifts to `DpdfNet2` if sustained CPU load exceeds 75% of 10 ms budget.
+    DpdfNet8,
+    /// DPDFNet-2 48 kHz High-Resolution (`dpdfnet2_48khz_hr.onnx` via `ort`).
+    DpdfNet2,
 }
 
 impl NoiseSuppressionBackend {
@@ -36,6 +41,8 @@ impl NoiseSuppressionBackend {
             Self::Standard => 2,
             Self::VoiceIsolation => 3,
             Self::DeepNoiseSuppression => 4,
+            Self::DpdfNet8 => 5,
+            Self::DpdfNet2 => 6,
         }
     }
 
@@ -45,6 +52,8 @@ impl NoiseSuppressionBackend {
             2 => Some(Self::Standard),
             3 => Some(Self::VoiceIsolation),
             4 => Some(Self::DeepNoiseSuppression),
+            5 => Some(Self::DpdfNet8),
+            6 => Some(Self::DpdfNet2),
             _ => None,
         }
     }
@@ -239,13 +248,15 @@ pub fn active_noise_suppression() -> NoiseSuppressionBackend {
     )
 }
 
-/// Automatic input sensitivity in effect: chosen, and Voice Isolation or Deep Noise
-/// Suppression is running to detect speech.
+/// Automatic input sensitivity in effect: chosen, and an AI denoiser is running to detect speech.
 pub(crate) fn automatic_sensitivity() -> bool {
     AUTO_SENSITIVITY.load(Ordering::Acquire)
         && matches!(
             active_noise_suppression(),
-            NoiseSuppressionBackend::VoiceIsolation | NoiseSuppressionBackend::DeepNoiseSuppression
+            NoiseSuppressionBackend::VoiceIsolation
+                | NoiseSuppressionBackend::DeepNoiseSuppression
+                | NoiseSuppressionBackend::DpdfNet8
+                | NoiseSuppressionBackend::DpdfNet2
         )
 }
 
@@ -426,9 +437,15 @@ pub(crate) fn scale(samples: &mut [f32], gain: f32) {
 pub(crate) struct Processing {
     echo: Option<Box<crate::echo::Canceller>>,
     agc: Option<crate::agc::Agc>,
+    hpf: Option<crate::voice_cleanup::HighPass80>,
     sonora_ns: Option<Box<crate::deep_filter::SonoraNs>>,
     denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     deep_filter: Option<Box<crate::deep_filter::DeepFilterRunner>>,
+    dpdf: Option<Box<crate::dpdfnet::DpdfRunner>>,
+    pause_gate: Option<Box<crate::voice_cleanup::LookaheadPauseGate>>,
+    studio_polish: Option<Box<crate::voice_cleanup::StudioPolish>>,
+    /// Last non-neural cleanup status published (avoids locking the status mutex per frame).
+    status_kind: u8,
     /// Whether the last frame can open the send gate (None when off / Standard).
     speech: Option<bool>,
     /// Frames left in which a key strike's ringing can't count as a voice.
@@ -473,61 +490,154 @@ impl Processing {
             self.agc = None;
             0.0
         };
-        match active_noise_suppression() {
+        let backend = active_noise_suppression();
+        let cleanup = crate::voice_cleanup::voice_cleanup();
+        let neural_pipeline = matches!(
+            backend,
+            NoiseSuppressionBackend::DpdfNet8
+                | NoiseSuppressionBackend::DpdfNet2
+                | NoiseSuppressionBackend::DeepNoiseSuppression
+        );
+        // Stage 1: 80 Hz 2nd-order Butterworth high-pass rumble filter before neural inference.
+        if neural_pipeline {
+            self.hpf.get_or_insert_default().apply(frame);
+        } else {
+            self.hpf = None;
+        }
+        // Stage 2: Core AI denoiser (strictly mutually exclusive: never double-filter).
+        let mut ai_speech_hint: Option<bool> = None;
+        match backend {
             NoiseSuppressionBackend::Off => {
                 self.sonora_ns = None;
                 self.denoiser = None;
                 self.deep_filter = None;
+                self.dpdf = None;
                 crate::deep_filter::set_idle_status();
+                if self.status_kind != 1 {
+                    self.status_kind = 1;
+                    crate::voice_cleanup::set_cleanup_state(crate::voice_cleanup::VoiceCleanupState::Idle);
+                }
                 self.reset_speech_tracking();
             }
             NoiseSuppressionBackend::Standard => {
-                // sonora-ns ONLY: bypass nnnoiseless and DeepFilterNet3.
+                // sonora-ns ONLY: bypass nnnoiseless, DeepFilterNet3, and DPDFNet.
                 self.denoiser = None;
                 self.deep_filter = None;
+                self.dpdf = None;
                 crate::deep_filter::set_idle_status();
+                if self.status_kind != 2 {
+                    self.status_kind = 2;
+                    crate::voice_cleanup::set_cleanup_state(crate::voice_cleanup::VoiceCleanupState::Active {
+                        engine: "WebRTC (sonora-ns)",
+                        ms_per_frame: 0.0,
+                    });
+                }
                 self.reset_speech_tracking();
                 self.sonora_ns.get_or_insert_default().apply(frame);
             }
             NoiseSuppressionBackend::VoiceIsolation => {
-                // nnnoiseless ONLY: bypass sonora-ns and DeepFilterNet3.
+                // nnnoiseless ONLY: bypass sonora-ns, DeepFilterNet3, and DPDFNet.
                 self.sonora_ns = None;
                 self.deep_filter = None;
+                self.dpdf = None;
                 crate::deep_filter::set_idle_status();
+                if self.status_kind != 3 {
+                    self.status_kind = 3;
+                    crate::voice_cleanup::set_cleanup_state(crate::voice_cleanup::VoiceCleanupState::Active {
+                        engine: "RNNoise",
+                        ms_per_frame: 0.0,
+                    });
+                }
                 self.apply_nnnoiseless(frame, raised);
             }
             NoiseSuppressionBackend::DeepNoiseSuppression => {
-                // DeepFilterNet3 ONLY: bypass sonora-ns (never double-filter).
-                // Fall back automatically to nnnoiseless while loading or if
-                // DeepFilterNet3 fails.
+                // DeepFilterNet3 ONLY: bypass sonora-ns and DPDFNet.
+                // Falls back explicitly to nnnoiseless (reported in UI badge) if loading/inference fails.
                 self.sonora_ns = None;
+                self.dpdf = None;
+                self.status_kind = 4;
                 let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
                 let backup = *frame;
                 let runner = self.deep_filter.get_or_insert_default();
                 match runner.process(frame) {
                     Ok(Some(lsnr)) => {
                         self.denoiser = None;
-                        self.update_speech_verdict(lsnr >= 0.0, above_floor, residual, crest, low, periodic);
+                        let likely = lsnr >= 0.0;
+                        ai_speech_hint = Some(likely);
+                        self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                     Ok(None) => {
                         // Model is still loading off-thread: use nnnoiseless alone.
                         let speech = self.run_nnnoiseless_hops(frame);
-                        self.update_speech_verdict(speech.is_finite() && speech >= 0.5, above_floor, residual, crest, low, periodic);
+                        let likely = speech.is_finite() && speech >= 0.5;
+                        ai_speech_hint = Some(likely);
+                        self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                     Err(_) => {
-                        // Inference/load failed: restore the clean pre-DFN frame for nnnoiseless.
+                        // Inference/load failed: restore pre-DFN frame for nnnoiseless.
                         *frame = backup;
                         let speech = self.run_nnnoiseless_hops(frame);
-                        self.update_speech_verdict(speech.is_finite() && speech >= 0.5, above_floor, residual, crest, low, periodic);
+                        let likely = speech.is_finite() && speech >= 0.5;
+                        ai_speech_hint = Some(likely);
+                        self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
+                    }
+                }
+            }
+            NoiseSuppressionBackend::DpdfNet8 | NoiseSuppressionBackend::DpdfNet2 => {
+                // DPDFNet 48 kHz HR ONLY: strictly bypass sonora-ns, nnnoiseless, and DeepFilterNet3.
+                self.sonora_ns = None;
+                self.denoiser = None;
+                self.deep_filter = None;
+                self.status_kind = 5;
+                crate::deep_filter::set_idle_status();
+                let model = if backend == NoiseSuppressionBackend::DpdfNet8 {
+                    crate::dpdfnet::DpdfModel::DpdfNet8
+                } else {
+                    crate::dpdfnet::DpdfModel::DpdfNet2
+                };
+                let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
+                let runner = self.dpdf.get_or_insert_default();
+                match runner.process(model, frame, cleanup.wet_dry, cleanup.pause_gate != crate::voice_cleanup::PauseGateMode::Off) {
+                    Ok(Some(likely)) => {
+                        ai_speech_hint = Some(likely);
+                        self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
+                    }
+                    Ok(None) | Err(()) => {
+                        // Downloading/loading or explicit error: never silently substitute RNNoise.
+                        self.update_speech_verdict(above_floor, above_floor, residual, crest, low, periodic);
                     }
                 }
             }
         }
+        // Stage 3: Lookahead pause & far-voice gate ("Stay on My Voice").
+        if neural_pipeline {
+            self.pause_gate.get_or_insert_default().apply(
+                frame,
+                cleanup.pause_gate,
+                cleanup.far_voice_threshold_db,
+                ai_speech_hint,
+            );
+        } else {
+            self.pause_gate = None;
+        }
+        // Stage 4: Optional Studio Voice Polish (EQ + 3:1 soft-knee vocal compressor).
+        if neural_pipeline && cleanup.studio_polish {
+            self.studio_polish.get_or_insert_default().apply(frame);
+        } else {
+            self.studio_polish = None;
+        }
         scale(frame, input_gain());
         let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
         if boost > 1.0 {
-            for sample in frame {
+            for sample in frame.iter_mut() {
                 *sample = crate::limiter::soft(*sample * boost);
+            }
+        }
+        // Final pre-Soundboard safety soft limiter (-1 dBFS) for the 4-stage pipeline.
+        // Soundboard Anywhere's injector runs strictly AFTER this function returns.
+        if neural_pipeline {
+            for sample in frame.iter_mut() {
+                *sample = crate::voice_cleanup::soft_limit_minus_1db(*sample);
             }
         }
         raised
@@ -852,6 +962,10 @@ impl MicTest {
     pub fn level_db(&self) -> f32 {
         self.audio.test_level()
     }
+    /// Raw microphone level before processing, in dBFS (-100 when silent or not open yet).
+    pub fn raw_level_db(&self) -> f32 {
+        self.audio.test_raw_level()
+    }
     /// Still capturing (false after a failure or the idle stop).
     pub fn is_running(&self) -> bool {
         self.failure.get().is_none() && self.audio.running()
@@ -996,6 +1110,40 @@ mod tests {
         processing.apply(&mut [0.05; 960]);
         assert!(!processing.has_sonora_ns(), "sonora-ns must be bypassed during DeepNoiseSuppression");
         assert!(processing.has_fallback_denoiser(), "failed DeepFilterNet3 falls back to nnnoiseless");
+    }
+
+    #[test]
+    fn dpdfnet_bypasses_sonora_ns_and_nnnoiseless_without_silent_fallback() {
+        let _serial = test_serial();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_audio_settings(&AudioSettings::default());
+                crate::voice_cleanup::set_cleanup_state(crate::voice_cleanup::VoiceCleanupState::Idle);
+            }
+        }
+        let _reset = Reset;
+
+        let mut processing = Processing::default();
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            noise_suppression: Some(NoiseSuppressionBackend::Standard),
+            ..Default::default()
+        });
+        processing.apply(&mut [0.05; 960]);
+        assert!(processing.has_sonora_ns());
+
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            automatic_sensitivity: true,
+            noise_suppression: Some(NoiseSuppressionBackend::DpdfNet8),
+            ..Default::default()
+        });
+        assert_eq!(active_noise_suppression(), NoiseSuppressionBackend::DpdfNet8);
+        assert!(automatic_sensitivity());
+        processing.apply(&mut [0.05; 960]);
+        assert!(!processing.has_sonora_ns(), "sonora-ns must be bypassed during DPDFNet");
+        assert!(!processing.has_fallback_denoiser(), "DPDFNet must never silently revert to RNNoise");
     }
 
     /// A key strike every 300 ms, or low-pass noise swelling with each breath.

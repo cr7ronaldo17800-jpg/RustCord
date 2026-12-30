@@ -184,6 +184,31 @@ jobs:
       - *rust
       - *cache
 
+      - name: Provision DPDFNet ONNX assets for x64 tests
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\dpdfnet-test"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $ortZip = "$dir\ort.zip"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-win-x64-1.23.2.zip" -OutFile $ortZip
+          $ortHash = (Get-FileHash -Path $ortZip -Algorithm SHA256).Hash.ToLower()
+          if ($ortHash -ne "0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd") { throw "ORT SHA-256 mismatch: $ortHash" }
+          Expand-Archive -Path $ortZip -DestinationPath "$dir\ort" -Force
+          $dll = (Get-ChildItem -Path "$dir\ort" -Recurse -Filter "onnxruntime.dll" | Select-Object -First 1).FullName
+          $m8 = "$dir\dpdfnet8_48khz_hr.onnx"
+          Invoke-WebRequest -Uri "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/dpdfnet8_48khz_hr.onnx" -OutFile $m8
+          $m8Hash = (Get-FileHash -Path $m8 -Algorithm SHA256).Hash.ToLower()
+          if ($m8Hash -ne "7b3afbb260a08fe9af3d16e3bda992971be1e7e951d1dee7c2d235f5c43f5631") { throw "DPDFNet-8 SHA-256 mismatch: $m8Hash" }
+          $m2 = "$dir\dpdfnet2_48khz_hr.onnx"
+          Invoke-WebRequest -Uri "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/dpdfnet2_48khz_hr.onnx" -OutFile $m2
+          $m2Hash = (Get-FileHash -Path $m2 -Algorithm SHA256).Hash.ToLower()
+          if ($m2Hash -ne "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b") { throw "DPDFNet-2 SHA-256 mismatch: $m2Hash" }
+          "ORT_DYLIB_PATH=$dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTCORD_DPDFNET_MODEL=$m8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTCORD_DPDFNET2_MODEL=$m2" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTCORD_ASSERT_DPDFNET=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Test
         shell: cmd
         run: |

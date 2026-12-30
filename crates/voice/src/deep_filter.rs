@@ -16,6 +16,7 @@
 //!   execution with runtime CPU feature detection.
 
 use crate::Frame;
+use crate::voice_cleanup::{VoiceCleanupState, set_cleanup_state};
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// Fixed 10 ms hop size at 48 kHz (required by DeepFilterNet3 and `sonora-ns`).
 pub const HOP: usize = 480;
@@ -380,6 +382,9 @@ pub(crate) struct DeepFilterRunner {
     applied_atten_db: f32,
     applied_post_filter: bool,
     failed: bool,
+    hops_measured: u32,
+    ema_ms: f32,
+    last_report_hop: u32,
     /// When `true`, skip spawning `DfTract` (used by unit tests verifying fallback).
     #[cfg(test)]
     force_fail: bool,
@@ -395,6 +400,9 @@ impl Default for DeepFilterRunner {
             applied_atten_db: 100.0,
             applied_post_filter: false,
             failed: false,
+            hops_measured: 0,
+            ema_ms: 0.0,
+            last_report_hop: 0,
             #[cfg(test)]
             force_fail: false,
         }
@@ -442,6 +450,7 @@ impl DeepFilterRunner {
             let (mut tx, rx) = rtrb::RingBuffer::new(1);
             self.incoming = Some(rx);
             DFN_STATUS.store(DeepFilterStatus::Loading as u8, Ordering::Relaxed);
+            set_cleanup_state(VoiceCleanupState::Loading { model: "DeepFilterNet3" });
             let spawned = std::thread::Builder::new()
                 .name("rustcord-dfn3-loader".into())
                 .spawn(move || {
@@ -453,6 +462,10 @@ impl DeepFilterRunner {
                 self.incoming = None;
                 self.failed = true;
                 DFN_STATUS.store(DeepFilterStatus::Fallback as u8, Ordering::Relaxed);
+                set_cleanup_state(VoiceCleanupState::Fallback {
+                    engine: "RNNoise",
+                    reason: format!("DeepFilterNet3 thread failed: {e}"),
+                });
             }
         }
     }
@@ -478,7 +491,14 @@ impl DeepFilterRunner {
                 self.applied_post_filter = post_filter;
                 self.model = Some(model);
                 self.failed = false;
+                self.hops_measured = 0;
+                self.ema_ms = 0.0;
+                self.last_report_hop = 0;
                 DFN_STATUS.store(DeepFilterStatus::Active as u8, Ordering::Relaxed);
+                set_cleanup_state(VoiceCleanupState::Active {
+                    engine: "DeepFilterNet3",
+                    ms_per_frame: 0.0,
+                });
                 log::info!("deep noise suppression: DeepFilterNet3 ready");
             }
             Err(e) => {
@@ -486,6 +506,10 @@ impl DeepFilterRunner {
                 self.model = None;
                 self.failed = true;
                 DFN_STATUS.store(DeepFilterStatus::Fallback as u8, Ordering::Relaxed);
+                set_cleanup_state(VoiceCleanupState::Fallback {
+                    engine: "RNNoise",
+                    reason: e,
+                });
             }
         }
     }
@@ -516,7 +540,10 @@ impl DeepFilterRunner {
         }
 
         let mut max_lsnr = -15.0f32;
+        let mut hops = self.hops_measured;
+        let mut ema = self.ema_ms;
         let run = self.frame_buf.process_chunk(frame, |in_hop, out_hop| {
+            let t0 = Instant::now();
             let noisy = ArrayView2::from_shape((1, HOP), in_hop)
                 .map_err(|_| "invalid input shape")?;
             let enh = ArrayViewMut2::from_shape((1, HOP), out_hop)
@@ -524,16 +551,28 @@ impl DeepFilterRunner {
             let lsnr = model
                 .process(noisy, enh)
                 .map_err(|_| "DeepFilterNet3 inference failed")?;
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            hops = hops.saturating_add(1);
+            ema = if hops == 1 { ms } else { ema * 0.9 + ms * 0.1 };
             if !lsnr.is_finite() || out_hop.iter().any(|s| !s.is_finite()) {
                 return Err("DeepFilterNet3 produced non-finite audio");
             }
             max_lsnr = max_lsnr.max(lsnr);
             Ok(())
         });
+        self.hops_measured = hops;
+        self.ema_ms = ema;
 
         match run {
             Ok(()) => {
                 DFN_STATUS.store(DeepFilterStatus::Active as u8, Ordering::Relaxed);
+                if self.hops_measured.saturating_sub(self.last_report_hop) >= 25 {
+                    self.last_report_hop = self.hops_measured;
+                    set_cleanup_state(VoiceCleanupState::Active {
+                        engine: "DeepFilterNet3",
+                        ms_per_frame: self.ema_ms,
+                    });
+                }
                 Ok(Some(max_lsnr))
             }
             Err(reason) => {
@@ -541,6 +580,10 @@ impl DeepFilterRunner {
                 self.model = None;
                 self.failed = true;
                 DFN_STATUS.store(DeepFilterStatus::Fallback as u8, Ordering::Relaxed);
+                set_cleanup_state(VoiceCleanupState::Fallback {
+                    engine: "RNNoise",
+                    reason: reason.to_string(),
+                });
                 Err(reason)
             }
         }

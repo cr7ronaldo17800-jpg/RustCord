@@ -497,6 +497,8 @@ pub enum NoiseSuppressionMode {
     Standard,
     VoiceIsolation,
     DeepNoiseSuppression,
+    DpdfNet8,
+    DpdfNet2,
 }
 
 impl NoiseSuppressionMode {
@@ -506,7 +508,13 @@ impl NoiseSuppressionMode {
             Self::Standard => voice::NoiseSuppressionBackend::Standard,
             Self::VoiceIsolation => voice::NoiseSuppressionBackend::VoiceIsolation,
             Self::DeepNoiseSuppression => voice::NoiseSuppressionBackend::DeepNoiseSuppression,
+            Self::DpdfNet8 => voice::NoiseSuppressionBackend::DpdfNet8,
+            Self::DpdfNet2 => voice::NoiseSuppressionBackend::DpdfNet2,
         }
+    }
+
+    pub fn is_neural(self) -> bool {
+        matches!(self, Self::DpdfNet8 | Self::DpdfNet2 | Self::DeepNoiseSuppression)
     }
 
     pub fn label(self) -> &'static str {
@@ -515,6 +523,30 @@ impl NoiseSuppressionMode {
             Self::Standard => "Standard",
             Self::VoiceIsolation => "RNNoise",
             Self::DeepNoiseSuppression => "DeepFilterNet3",
+            Self::DpdfNet8 => "DPDFNet-8 Ultra",
+            Self::DpdfNet2 => "DPDFNet-2",
+        }
+    }
+
+    pub fn from_plugin_engine(engine: rencord::plugins::deep_noise_suppression::EngineChoice) -> Self {
+        use rencord::plugins::deep_noise_suppression::EngineChoice;
+        match engine {
+            EngineChoice::DpdfNet8 => Self::DpdfNet8,
+            EngineChoice::DpdfNet2 => Self::DpdfNet2,
+            EngineChoice::DeepFilterNet3 => Self::DeepNoiseSuppression,
+            EngineChoice::Rnnoise => Self::VoiceIsolation,
+            EngineChoice::Off => Self::Off,
+        }
+    }
+
+    pub fn to_plugin_engine(self) -> Option<&'static str> {
+        match self {
+            Self::DpdfNet8 => Some("dpdfnet8"),
+            Self::DpdfNet2 => Some("dpdfnet2"),
+            Self::DeepNoiseSuppression => Some("deepfilternet3"),
+            Self::VoiceIsolation => Some("rnnoise"),
+            Self::Off => Some("off"),
+            Self::Standard => None,
         }
     }
 }
@@ -1014,6 +1046,8 @@ pub struct VoiceUi {
     pub mic_test: Option<voice::MicTest>,
     /// The mic test meter as drawn (dBFS; falls back smoothly).
     pub meter: f32,
+    /// Raw unprocessed mic meter as drawn (dBFS) for A/B comparison.
+    pub raw_meter: f32,
     /// The Noise Suppression popover's mic test deafened you in the call
     /// (as Discord's does); stopping it undeafens you.
     pub test_deafened: bool,
@@ -1034,7 +1068,7 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, raw_meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
         ui.apply();
         ui
     }
@@ -1063,9 +1097,10 @@ impl VoiceUi {
     pub fn toggle_mic_test(&mut self) {
         self.mic_test = if self.mic_testing() { None } else { Some(voice::MicTest::start()) };
         self.meter = -100.0;
+        self.raw_meter = -100.0;
     }
 
-    /// The mic test's meter as drawn this frame (dBFS, -100 while not
+    /// The mic test's processed meter as drawn this frame (dBFS, -100 while not
     /// testing): it rises at once and falls back gently (40 dB/s).
     pub fn test_meter(&mut self, dt: f32) -> f32 {
         let level = self.mic_test.as_ref().filter(|m| m.is_running()).map(|m| m.level_db());
@@ -1075,6 +1110,17 @@ impl VoiceUi {
             None => -100.0,
         };
         self.meter
+    }
+
+    /// The mic test's raw unprocessed input meter as drawn this frame (dBFS).
+    pub fn test_raw_meter(&mut self, dt: f32) -> f32 {
+        let level = self.mic_test.as_ref().filter(|m| m.is_running()).map(|m| m.raw_level_db());
+        self.raw_meter = match level {
+            Some(l) if l >= self.raw_meter => l,
+            Some(l) => (self.raw_meter - 40.0 * dt.min(0.1)).max(l),
+            None => -100.0,
+        };
+        self.raw_meter
     }
 
     /// Apply and save.
@@ -1748,14 +1794,29 @@ impl RustCord {
         use rencord::plugins::volume_booster::{ID, highest};
         let limit = self.rencord.enabled(ID).map_or(200, |p| highest(&p.settings.text("highestVolume")));
         voice::set_volume_limit(limit);
-        let dfn = self.deep_noise_suppression().unwrap_or_default();
+        let dfn_entry = self.rencord.entries().iter().find(|e| e.meta.id == rencord::plugins::deep_noise_suppression::ID);
+        let dfn_saved = dfn_entry
+            .map(|e| rencord::plugins::deep_noise_suppression::Options::new(&e.settings))
+            .unwrap_or_default();
         let dfn_plugin_on = self.deep_noise_suppression().is_some_and(|o| o.enabled);
-        let dfn_mode_on = self.voice_ui.prefs.effective_noise_suppression() == NoiseSuppressionMode::DeepNoiseSuppression;
+        let ns_mode = self.voice_ui.prefs.effective_noise_suppression();
+        let dfn_mode_on = ns_mode == NoiseSuppressionMode::DeepNoiseSuppression;
         voice::set_deep_noise_suppression(&voice::DeepNoiseSuppressionConfig {
-            enabled: dfn_plugin_on || dfn_mode_on,
-            atten_lim_db: dfn.atten_limit_db,
-            post_filter: dfn.post_filter,
-            model_path: dfn.model_path,
+            enabled: (dfn_plugin_on && dfn_saved.engine == rencord::plugins::deep_noise_suppression::EngineChoice::DeepFilterNet3) || dfn_mode_on,
+            atten_lim_db: dfn_saved.atten_limit_db,
+            post_filter: dfn_saved.post_filter,
+            model_path: dfn_saved.model_path,
+        });
+        let pause_gate = match dfn_saved.pause_gate {
+            rencord::plugins::deep_noise_suppression::GateChoice::Off => voice::PauseGateMode::Off,
+            rencord::plugins::deep_noise_suppression::GateChoice::Gentle => voice::PauseGateMode::Gentle,
+            rencord::plugins::deep_noise_suppression::GateChoice::Strong => voice::PauseGateMode::Strong,
+        };
+        voice::set_voice_cleanup(&voice::VoiceCleanupConfig {
+            wet_dry: dfn_saved.wet_dry,
+            pause_gate,
+            far_voice_threshold_db: dfn_saved.far_voice_db,
+            studio_polish: dfn_saved.studio_polish,
         });
         let respect_mute = self.soundboard_anywhere().map_or(true, |o| o.respect_mute);
         voice::set_respect_self_mute(respect_mute);
@@ -1936,10 +1997,12 @@ impl RustCord {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                         for mode in [
-                            NoiseSuppressionMode::Off,
-                            NoiseSuppressionMode::Standard,
-                            NoiseSuppressionMode::VoiceIsolation,
+                            NoiseSuppressionMode::DpdfNet8,
+                            NoiseSuppressionMode::DpdfNet2,
                             NoiseSuppressionMode::DeepNoiseSuppression,
+                            NoiseSuppressionMode::VoiceIsolation,
+                            NoiseSuppressionMode::Standard,
+                            NoiseSuppressionMode::Off,
                         ] {
                             let selected = current_mode == mode;
                             let btn = if selected {
@@ -1967,18 +2030,26 @@ impl RustCord {
                     if let Some(problem) = self.voice_ui.mic_test.as_ref().and_then(|m| m.problem()) {
                         ui.label(RichText::new(crate::ui::mic_notice::test_text(problem)).size(12.0).color(t.danger));
                     }
-                    ui.label(RichText::new(crate::i18n::tr("Powered by")).font(strong.clone()).color(t.header_primary));
-                    let powered = match current_mode {
-                        NoiseSuppressionMode::Off => "Off",
-                        NoiseSuppressionMode::Standard => "WebRTC (sonora-ns)",
-                        NoiseSuppressionMode::VoiceIsolation => "RNNoise",
-                        NoiseSuppressionMode::DeepNoiseSuppression => match voice::deep_filter_status() {
-                            voice::DeepFilterStatus::Loading => "DeepFilterNet3 (loading…)",
-                            voice::DeepFilterStatus::Fallback => "RNNoise (DeepFilterNet3 fallback)",
-                            _ => "DeepFilterNet3",
-                        },
+                    ui.label(RichText::new(crate::i18n::tr("Status")).font(strong.clone()).color(t.header_primary));
+                    let status = voice::voice_cleanup_status();
+                    let status_color = match &status {
+                        voice::VoiceCleanupState::Active { .. } => VOICE_GREEN,
+                        voice::VoiceCleanupState::Error(_) => t.danger,
+                        voice::VoiceCleanupState::Downloading { .. }
+                        | voice::VoiceCleanupState::Loading { .. }
+                        | voice::VoiceCleanupState::AutoSwitched { .. }
+                        | voice::VoiceCleanupState::Fallback { .. } => Color32::from_rgb(0xF0, 0xB2, 0x32),
+                        voice::VoiceCleanupState::Idle => t.text_muted,
                     };
-                    ui.label(RichText::new(powered).size(14.0).color(t.text_normal));
+                    let status_text = if current_mode == NoiseSuppressionMode::Off {
+                        "Off".to_string()
+                    } else {
+                        status.badge_text()
+                    };
+                    ui.label(RichText::new(status_text).size(12.5).color(status_color));
+                    if matches!(status, voice::VoiceCleanupState::Downloading { .. } | voice::VoiceCleanupState::Loading { .. }) {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
                 });
             });
         if testing {
@@ -1990,8 +2061,12 @@ impl RustCord {
             self.apply_audio_plugins();
         } else if on != (current_mode != NoiseSuppressionMode::Off) {
             if on {
-                let target = if self.deep_noise_suppression().is_some_and(|o| o.enabled) {
-                    NoiseSuppressionMode::DeepNoiseSuppression
+                let target = if let Some(opts) = self.deep_noise_suppression() {
+                    if opts.enabled {
+                        NoiseSuppressionMode::from_plugin_engine(opts.engine)
+                    } else {
+                        NoiseSuppressionMode::DpdfNet8
+                    }
                 } else {
                     NoiseSuppressionMode::VoiceIsolation
                 };
@@ -2527,7 +2602,7 @@ impl RustCord {
         if iresp.hovered() {
             ui.painter().rect_filled(iso, 6.0, t.bg_hover);
         }
-        let ic = if ns_mode == NoiseSuppressionMode::DeepNoiseSuppression {
+        let ic = if ns_mode.is_neural() {
             VOICE_GREEN
         } else if iresp.hovered() {
             t.header_primary

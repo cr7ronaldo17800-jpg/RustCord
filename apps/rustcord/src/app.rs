@@ -1526,6 +1526,7 @@ impl RustCord {
         };
 
         crate::ui::sidebar::keep_selections(&app.ctx, &app.last_channel);
+        crate::dpdfnet_download::register();
         app.restore_theme();
         app.apply_audio_plugins();
         // The Spotify controller was an experiment before it became the

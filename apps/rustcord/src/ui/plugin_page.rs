@@ -165,13 +165,26 @@ impl RustCord {
             if entry_id == Some(rencord::plugins::custom_rpc::ID) {
                 custom_rpc_changed = true;
             }
-            if entry_id == Some(rencord::plugins::deep_noise_suppression::ID) && key == "enabled" {
-                if matches!(value, SettingValue::Bool(true)) {
-                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression);
-                    self.voice_ui.changed();
-                } else if self.voice_ui.prefs.effective_noise_suppression() == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression {
-                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
-                    self.voice_ui.changed();
+            if entry_id == Some(rencord::plugins::deep_noise_suppression::ID) {
+                match key {
+                    "enabled" => {
+                        if matches!(value, SettingValue::Bool(true)) {
+                            let engine = self.rencord.entries().get(i).map(|e| rencord::plugins::deep_noise_suppression::Options::new(&e.settings).engine).unwrap_or(rencord::plugins::deep_noise_suppression::EngineChoice::DpdfNet8);
+                            self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::from_plugin_engine(engine));
+                            self.voice_ui.changed();
+                        } else if self.voice_ui.prefs.effective_noise_suppression().is_neural() {
+                            self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
+                            self.voice_ui.changed();
+                        }
+                    }
+                    "engine" => {
+                        if let SettingValue::Text(ref txt) = value {
+                            let engine = rencord::plugins::deep_noise_suppression::EngineChoice::from_setting(txt);
+                            self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::from_plugin_engine(engine));
+                            self.voice_ui.changed();
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.rencord.set_setting(i, key, value);
@@ -196,11 +209,15 @@ impl RustCord {
             self.spotify_panel = Default::default();
         }
         if id == rencord::plugins::deep_noise_suppression::ID {
-            let dfn_on = on && self.deep_noise_suppression().is_some_and(|o| o.enabled);
-            if dfn_on {
-                self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression);
-                self.voice_ui.changed();
-            } else if self.voice_ui.prefs.effective_noise_suppression() == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression {
+            if let Some(opts) = self.deep_noise_suppression() {
+                if on && opts.enabled {
+                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::from_plugin_engine(opts.engine));
+                    self.voice_ui.changed();
+                } else if self.voice_ui.prefs.effective_noise_suppression().is_neural() {
+                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
+                    self.voice_ui.changed();
+                }
+            } else if self.voice_ui.prefs.effective_noise_suppression().is_neural() {
                 self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
                 self.voice_ui.changed();
             }
@@ -442,6 +459,29 @@ fn plugin_window(ctx: &egui::Context, t: &Theme, i: usize, e: &Entry, words: &[S
             if e.meta.id == "MessageLogger" && e.enabled {
                 if Button::secondary("Open message log").show(ui, t).clicked() {
                     super::message_log::open(ctx);
+                }
+                ui.add_space(8.0);
+            }
+            if e.meta.id == rencord::plugins::deep_noise_suppression::ID {
+                let status = voice::voice_cleanup_status();
+                let color = match &status {
+                    voice::VoiceCleanupState::Active { .. } => crate::voice_call::VOICE_GREEN,
+                    voice::VoiceCleanupState::Error(_) => t.danger,
+                    voice::VoiceCleanupState::Downloading { .. }
+                    | voice::VoiceCleanupState::Loading { .. }
+                    | voice::VoiceCleanupState::AutoSwitched { .. }
+                    | voice::VoiceCleanupState::Fallback { .. } => Color32::from_rgb(0xF0, 0xB2, 0x32),
+                    voice::VoiceCleanupState::Idle => t.text_muted,
+                };
+                egui::Frame::none()
+                    .fill(t.bg_secondary)
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status.badge_text()).size(12.5).strong().color(color));
+                    });
+                if matches!(status, voice::VoiceCleanupState::Downloading { .. } | voice::VoiceCleanupState::Loading { .. }) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 ui.add_space(8.0);
             }

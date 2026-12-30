@@ -65,6 +65,8 @@ serde_json = "1"
 tiny-skia = "0.11"
 # RustCord user registry keys (hashed Discord IDs, see src/registry.rs).
 sha2 = "0.10"
+# Preflight validation of dynamically loaded ONNX Runtime shared library (already in Cargo.lock).
+libloading = "=0.8.9"
 # The Translate plugin, on this PC (src/translate.rs): Firefox Translations'
 # engine in Rust (MPL-2.0; its scalar kernel, no C++ build, and its int8
 # embeddings, ~50 MB less RAM), whatlang to tell which language a message

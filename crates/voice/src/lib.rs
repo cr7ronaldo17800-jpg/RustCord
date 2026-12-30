@@ -49,6 +49,7 @@ mod capture;
 mod congestion;
 mod crypto;
 mod deep_filter;
+mod dpdfnet;
 mod echo;
 mod health;
 mod jitter;
@@ -58,6 +59,7 @@ mod mic_sound;
 mod mixer;
 mod limiter;
 mod effects;
+mod voice_cleanup;
 pub use effects::{VoiceEffects, set_voice_effects};
 pub use limiter::{set_volume_limit, volume_limit};
 mod presentation;
@@ -100,7 +102,7 @@ use tokio::sync::{oneshot, watch};
 use transport::{Controls, Credentials, Status};
 use zeroize::Zeroizing;
 
-pub use audio::{call_input_level_db, call_microphone_problem, MicrophoneProblem};
+pub use audio::{call_input_level_db, call_microphone_problem, call_raw_input_level_db, MicrophoneProblem};
 pub use mic_app::AppAudio;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
 pub use regions::{RegionLatency, RegionServers, rank_regions};
@@ -109,6 +111,13 @@ pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use deep_filter::{
     BUNDLED_MODEL_SHA256, DeepFilterStatus, DeepNoiseSuppressionConfig, deep_filter_status,
     deep_noise_suppression, set_deep_noise_suppression,
+};
+pub use dpdfnet::{
+    DpdfModel, ORT_MINOR_VERSION, init_ort_from, set_dpdfnet_hooks,
+};
+pub use voice_cleanup::{
+    PauseGateMode, VoiceCleanupConfig, VoiceCleanupState, raw_mic_bypass, set_raw_mic_bypass,
+    set_voice_cleanup, voice_cleanup, voice_cleanup_status,
 };
 pub use mic_sound::{respect_self_mute, set_respect_self_mute};
 pub use settings::{
