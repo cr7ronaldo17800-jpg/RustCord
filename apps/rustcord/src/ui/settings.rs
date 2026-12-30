@@ -4753,6 +4753,57 @@ impl RustCord {
             self.voice_ui.changed();
         }
         }
+        ui.add_space(10.0);
+        let ns_mode = self.voice_ui.prefs.effective_noise_suppression();
+        let dfn_on = ns_mode == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression;
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Deep Noise Suppression (DeepFilterNet3)",
+            "Krisp-grade pure-Rust AI noise suppression at 48 kHz. Runs locally with no telemetry and falls back to RNNoise if unavailable.",
+            dfn_on,
+        ) {
+            let next = if v {
+                crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression
+            } else {
+                crate::voice_call::NoiseSuppressionMode::VoiceIsolation
+            };
+            self.voice_ui.prefs.set_noise_suppression_mode(next);
+            self.voice_ui.changed();
+            self.apply_audio_plugins();
+        }
+        if dfn_on {
+            let status_text = match voice::deep_filter_status() {
+                voice::DeepFilterStatus::Loading => "DeepFilterNet3 is loading off the audio thread (RNNoise fallback active)…",
+                voice::DeepFilterStatus::Fallback => "DeepFilterNet3 unavailable; running RNNoise fallback.",
+                voice::DeepFilterStatus::Active => "DeepFilterNet3 active (RNNoise and WebRTC NS bypassed).",
+                voice::DeepFilterStatus::Idle => "DeepFilterNet3 ready for the next call or mic test.",
+            };
+            note(ui, t, status_text);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for (mode, label) in [
+                (crate::voice_call::NoiseSuppressionMode::Off, "Off"),
+                (crate::voice_call::NoiseSuppressionMode::Standard, "Standard (WebRTC)"),
+                (crate::voice_call::NoiseSuppressionMode::VoiceIsolation, "Voice Isolation (RNNoise)"),
+                (crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression, "DeepFilterNet3"),
+            ] {
+                let selected = ns_mode == mode;
+                let btn = if selected {
+                    super::button::Button::primary(label)
+                } else {
+                    super::button::Button::secondary(label)
+                }
+                .size(super::button::Size::Sm)
+                .show(ui, t);
+                if btn.clicked() && !selected {
+                    self.voice_ui.prefs.set_noise_suppression_mode(mode);
+                    self.voice_ui.changed();
+                    self.apply_audio_plugins();
+                }
+            }
+        });
         subheading(ui, t, "Input Mode");
         let ptt = self.voice_ui.prefs.push_to_talk;
         let activity = if open_mic { "Your microphone stays open: everything it picks up is sent." } else if auto { "RustCord sends while it hears you speak." } else { "RustCord sends while you speak, above the Input Sensitivity level." };

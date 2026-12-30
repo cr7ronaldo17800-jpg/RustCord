@@ -10,6 +10,7 @@ pub mod better_sessions;
 mod better_nsfw_tag;
 mod clear_urls;
 mod compress_to_fit;
+pub mod deep_noise_suppression;
 pub mod do_not_track;
 pub mod fake_nitro;
 pub mod fake_message;
@@ -35,6 +36,7 @@ pub mod server_details;
 mod show_hidden_channels;
 pub mod silent_message_toggle;
 pub mod silent_typing;
+pub mod soundboard_anywhere;
 pub mod spotify_controls;
 pub mod staff_tag;
 mod text_replace;
@@ -155,6 +157,8 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(SpotifyControls),
         Box::new(CompressToFit),
         Box::new(MicSoundboard),
+        Box::new(soundboard_anywhere::SoundboardAnywhere),
+        Box::new(deep_noise_suppression::DeepNoiseSuppression),
         Box::new(volume_booster::VolumeBooster),
         Box::new(voice_effects::VoiceEffects),
         Box::new(VoiceMessages),

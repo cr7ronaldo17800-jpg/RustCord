@@ -135,6 +135,7 @@ pub mod sensitive;
 mod official_notice;
 pub mod standing;
 pub mod soundboard;
+pub mod soundboard_cache;
 pub mod badges;
 pub mod invite;
 pub mod gift_card;

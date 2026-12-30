@@ -1518,6 +1518,21 @@ impl RustCord {
         self.rencord.enabled(rencord::plugins::mic_soundboard::ID).map(|p| rencord::plugins::mic_soundboard::Options::new(&p.settings))
     }
 
+    /// Soundboard Anywhere's settings, while it's enabled and its inner toggle is on.
+    pub fn soundboard_anywhere(&self) -> Option<rencord::plugins::soundboard_anywhere::Options> {
+        self.rencord
+            .enabled(rencord::plugins::soundboard_anywhere::ID)
+            .map(|p| rencord::plugins::soundboard_anywhere::Options::new(&p.settings))
+            .filter(|o| o.enabled)
+    }
+
+    /// Deep Noise Suppression's settings, while the plugin is enabled.
+    pub fn deep_noise_suppression(&self) -> Option<rencord::plugins::deep_noise_suppression::Options> {
+        self.rencord
+            .enabled(rencord::plugins::deep_noise_suppression::ID)
+            .map(|p| rencord::plugins::deep_noise_suppression::Options::new(&p.settings))
+    }
+
     /// Whether the server emoji `id` can be used in `channel`. An emoji not
     /// found in any server you're in can't be.
     pub fn custom_emoji_access(&self, id: Id, channel: Option<Id>) -> EmojiAccess {

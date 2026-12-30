@@ -231,7 +231,9 @@ pub enum Command {
     VoiceSuppress(bool),
     /// A soundboard sound for your outgoing voice (the MicSoundboard plugin):
     /// mono 48 kHz samples, volume applied, for the call `gen` in `channel` only.
-    VoiceMicSound { gen: u64, channel: Id, sound: std::sync::Arc<[f32]> },
+    VoiceMicSound { gen: u64, channel: Id, sound: std::sync::Arc<[f32]>, replace: bool },
+    /// Immediately stop and clear all injected soundboard sounds in the active call.
+    VoiceMicSoundStop,
     /// Live application audio for your outgoing voice (the MicSoundboard plugin):
     /// capture `app` at `volume`, or stop with `None`, for the call `gen` in `channel`.
     VoiceMicApp { gen: u64, channel: Id, app: Option<String>, volume: f32 },
@@ -2128,13 +2130,19 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::VoiceSuppress(on) => {
                 suppressed = on;
                 if let Some(c) = &call {
+                    c.set_server_muted(on);
                     c.set_self_mute(voice_where.is_some_and(|w| w.2) || on);
                 }
             }
-            Command::VoiceMicSound { gen, channel, sound } => {
+            Command::VoiceMicSound { gen, channel, sound, replace } => {
                 let there = gen == call_gen && voice_where.is_some_and(|w| w.1 == channel);
-                if !there || !call.as_ref().is_some_and(|c| c.play_mic_sound(sound)) {
+                if !there || !call.as_ref().is_some_and(|c| c.play_mic_sound_with_mode(sound, replace)) {
                     log::info!("voice: a soundboard sound for the mic was dropped (another call, no call audio, or too many waiting)");
+                }
+            }
+            Command::VoiceMicSoundStop => {
+                if let Some(c) = &call {
+                    c.stop_mic_sound();
                 }
             }
             Command::VoiceMicApp { gen, channel, app, volume } => {

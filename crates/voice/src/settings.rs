@@ -13,6 +13,43 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
+/// Noise-suppression backend for the microphone (applied after AEC and AGC, before
+/// the send gate and post-DSP soundboard injector).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoiseSuppressionBackend {
+    /// No noise suppression ("Studio" / bypassed).
+    Off,
+    /// Pure-Rust WebRTC noise suppression (`sonora-ns`).
+    Standard,
+    /// Pure-Rust RNNoise port (`nnnoiseless`, RustCord's "Voice Isolation").
+    #[default]
+    VoiceIsolation,
+    /// Pure-Rust DeepFilterNet3 (`deep-filter-rt` / `tract`), falling back
+    /// automatically to `nnnoiseless` if model loading or inference fails.
+    DeepNoiseSuppression,
+}
+
+impl NoiseSuppressionBackend {
+    fn to_code(self) -> u8 {
+        match self {
+            Self::Off => 1,
+            Self::Standard => 2,
+            Self::VoiceIsolation => 3,
+            Self::DeepNoiseSuppression => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Off),
+            2 => Some(Self::Standard),
+            3 => Some(Self::VoiceIsolation),
+            4 => Some(Self::DeepNoiseSuppression),
+            _ => None,
+        }
+    }
+}
+
 /// The microphone, speaker, volume and processing choices of Voice & Video.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSettings {
@@ -33,6 +70,9 @@ pub struct AudioSettings {
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
     /// the microphone as it is.
     pub voice_isolation: bool,
+    /// Explicit noise-suppression backend (`Off`, `Standard`, `VoiceIsolation`, or
+    /// `DeepNoiseSuppression`). `None` preserves compatibility with `voice_isolation`.
+    pub noise_suppression: Option<NoiseSuppressionBackend>,
     /// Echo cancellation (WebRTC's AEC3): what the speakers play is taken back out of the
     /// microphone, so the others don't hear themselves.
     pub echo_cancellation: bool,
@@ -56,6 +96,18 @@ pub struct AudioSettings {
     /// lowered while someone else in the call talks; `0.0` leaves it alone.
     pub stream_attenuation: f32,
 }
+impl AudioSettings {
+    /// Effective noise-suppression backend, honoring `noise_suppression` when set and
+    /// falling back to `voice_isolation` otherwise.
+    pub fn effective_noise_suppression(&self) -> NoiseSuppressionBackend {
+        self.noise_suppression.unwrap_or(if self.voice_isolation {
+            NoiseSuppressionBackend::VoiceIsolation
+        } else {
+            NoiseSuppressionBackend::Off
+        })
+    }
+}
+
 impl Default for AudioSettings {
     fn default() -> Self {
         Self {
@@ -67,6 +119,7 @@ impl Default for AudioSettings {
             voices: 1.0,
             streams: 1.0,
             voice_isolation: false,
+            noise_suppression: None,
             echo_cancellation: false,
             automatic_gain_control: false,
             listen_to_mic: false,
@@ -92,6 +145,8 @@ static VOICES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static STREAMS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
+/// 0 = derive from `ISOLATION`, 1..=4 = explicit `NoiseSuppressionBackend`.
+static NOISE_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
 static STREAM_ATTENUATION: AtomicU32 = AtomicU32::new(0);
@@ -119,6 +174,7 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
+    NOISE_BACKEND.store(settings.noise_suppression.map_or(0, NoiseSuppressionBackend::to_code), Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
     GAIN_CONTROL.store(settings.automatic_gain_control, Ordering::Release);
     LISTEN.store(settings.listen_to_mic, Ordering::Release);
@@ -156,6 +212,7 @@ pub fn audio_settings() -> AudioSettings {
         voices: voices(),
         streams: streams(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
+        noise_suppression: NoiseSuppressionBackend::from_code(NOISE_BACKEND.load(Ordering::Acquire)),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
         listen_to_mic: listen_to_mic(),
@@ -171,10 +228,25 @@ pub(crate) fn stream_attenuation() -> f32 {
     f32::from_bits(STREAM_ATTENUATION.load(Ordering::Acquire))
 }
 
-/// Automatic input sensitivity in effect: chosen, and Voice Isolation's RNNoise running
-/// to detect speech.
+/// The active noise-suppression backend (mutually exclusive: never double-filtered).
+pub fn active_noise_suppression() -> NoiseSuppressionBackend {
+    NoiseSuppressionBackend::from_code(NOISE_BACKEND.load(Ordering::Acquire)).unwrap_or(
+        if ISOLATION.load(Ordering::Acquire) {
+            NoiseSuppressionBackend::VoiceIsolation
+        } else {
+            NoiseSuppressionBackend::Off
+        },
+    )
+}
+
+/// Automatic input sensitivity in effect: chosen, and Voice Isolation or Deep Noise
+/// Suppression is running to detect speech.
 pub(crate) fn automatic_sensitivity() -> bool {
-    AUTO_SENSITIVITY.load(Ordering::Acquire) && ISOLATION.load(Ordering::Acquire)
+    AUTO_SENSITIVITY.load(Ordering::Acquire)
+        && matches!(
+            active_noise_suppression(),
+            NoiseSuppressionBackend::VoiceIsolation | NoiseSuppressionBackend::DeepNoiseSuppression
+        )
 }
 
 /// The microphone is sent as it is, without a send gate ("Studio", or Custom
@@ -354,8 +426,10 @@ pub(crate) fn scale(samples: &mut [f32], gain: f32) {
 pub(crate) struct Processing {
     echo: Option<Box<crate::echo::Canceller>>,
     agc: Option<crate::agc::Agc>,
+    sonora_ns: Option<Box<crate::deep_filter::SonoraNs>>,
     denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
-    /// Whether the last frame can open the send gate (None in Studio).
+    deep_filter: Option<Box<crate::deep_filter::DeepFilterRunner>>,
+    /// Whether the last frame can open the send gate (None when off / Standard).
     speech: Option<bool>,
     /// Frames left in which a key strike's ringing can't count as a voice.
     transient: u8,
@@ -399,94 +473,55 @@ impl Processing {
             self.agc = None;
             0.0
         };
-        if ISOLATION.load(Ordering::Acquire) {
-            const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
-            /// Voice activity threshold for RNNoise's per-hop estimate.
-            const VAD_THRESHOLD: f32 = 0.5;
-            /// Speech must sit at least this far above the steady background floor (dB).
-            const ABOVE_FLOOR_DB: f32 = 5.0;
-            let denoiser = self
-                .denoiser
-                .get_or_insert_with(nnnoiseless::DenoiseState::new);
-            // RNNoise works on 16-bit-scaled samples ([-32768, 32767]).
-            let mut input = [0.0f32; HOP];
-            let mut output = [0.0f32; HOP];
-            // Measure before denoising. RNNoise can turn a broadband burst into
-            // something narrow enough to resemble a vowel, and its VAD rates steady
-            // fan noise high. Track the microphone's AC floor (discounting AGC) so a
-            // constant, ramping or stepping fan stays closed while speech opens at once.
-            let level = (ac_level_db(frame) - raised).max(-100.0);
-            let floor = if level <= -90.0 {
-                self.silent_frames = self.silent_frames.saturating_add(1);
-                self.steady_frames = 0;
-                if self.silent_frames >= 5 { Some(level) } else { self.noise_floor_db }
-            } else {
-                self.silent_frames = 0;
-                if self.noise_floor_db.is_none() {
-                    self.level_avg = level;
-                    self.steady_frames = 0;
-                } else {
-                    if (level - self.level_avg).abs() < 2.0 {
-                        self.steady_frames = self.steady_frames.saturating_add(1);
-                    } else {
-                        self.steady_frames = 0;
+        match active_noise_suppression() {
+            NoiseSuppressionBackend::Off => {
+                self.sonora_ns = None;
+                self.denoiser = None;
+                self.deep_filter = None;
+                crate::deep_filter::set_idle_status();
+                self.reset_speech_tracking();
+            }
+            NoiseSuppressionBackend::Standard => {
+                // sonora-ns ONLY: bypass nnnoiseless and DeepFilterNet3.
+                self.denoiser = None;
+                self.deep_filter = None;
+                crate::deep_filter::set_idle_status();
+                self.reset_speech_tracking();
+                self.sonora_ns.get_or_insert_default().apply(frame);
+            }
+            NoiseSuppressionBackend::VoiceIsolation => {
+                // nnnoiseless ONLY: bypass sonora-ns and DeepFilterNet3.
+                self.sonora_ns = None;
+                self.deep_filter = None;
+                crate::deep_filter::set_idle_status();
+                self.apply_nnnoiseless(frame, raised);
+            }
+            NoiseSuppressionBackend::DeepNoiseSuppression => {
+                // DeepFilterNet3 ONLY: bypass sonora-ns (never double-filter).
+                // Fall back automatically to nnnoiseless while loading or if
+                // DeepFilterNet3 fails.
+                self.sonora_ns = None;
+                let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
+                let backup = *frame;
+                let runner = self.deep_filter.get_or_insert_default();
+                match runner.process(frame) {
+                    Ok(Some(lsnr)) => {
+                        self.denoiser = None;
+                        self.update_speech_verdict(lsnr >= 0.0, above_floor, residual, crest, low, periodic);
                     }
-                    self.level_avg += 0.15 * (level - self.level_avg);
-                }
-                let floor_rise = if self.steady_frames >= 40 {
-                    1.0
-                } else if self.speech == Some(true) {
-                    0.02
-                } else {
-                    0.1
-                };
-                Some(self.noise_floor_db.map_or(level, |prev| level.min(prev + floor_rise)))
-            };
-            self.noise_floor_db = floor;
-            let above_floor = floor.is_some_and(|floor| level > floor + ABOVE_FLOOR_DB);
-            let residual = prediction_error(frame);
-            let (crest, low, periodic) = voice_features(frame);
-            let mut speech = 0.0f32;
-            for hop in frame.chunks_exact_mut(HOP) {
-                for (scaled, &sample) in input.iter_mut().zip(hop.iter()) {
-                    *scaled = if sample.is_finite() {
-                        sample.clamp(-1.0, 1.0) * 32_767.0
-                    } else {
-                        0.0
-                    };
-                }
-                // (Its voice activity estimate comes with the denoising, at no extra cost.)
-                speech = speech.max(denoiser.process_frame(&mut output, &input));
-                for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
-                    *sample = if denoised.is_finite() {
-                        (denoised / 32_767.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    Ok(None) => {
+                        // Model is still loading off-thread: use nnnoiseless alone.
+                        let speech = self.run_nnnoiseless_hops(frame);
+                        self.update_speech_verdict(speech.is_finite() && speech >= 0.5, above_floor, residual, crest, low, periodic);
+                    }
+                    Err(_) => {
+                        // Inference/load failed: restore the clean pre-DFN frame for nnnoiseless.
+                        *frame = backup;
+                        let speech = self.run_nnnoiseless_hops(frame);
+                        self.update_speech_verdict(speech.is_finite() && speech >= 0.5, above_floor, residual, crest, low, periodic);
+                    }
                 }
             }
-            // A voice is pitched, mostly below 2 kHz, above the steady background floor,
-            // and not a sudden broadband click. Only that opens the gate: RNNoise alone
-            // also calls key strikes, breaths and steady fans speech.
-            // (Its output is a hop behind its input, so a click's ringing can still
-            // resemble a vowel in the next frame.)
-            let attack = residual > 0.25 && crest > 0.45;
-            let likely = speech.is_finite() && speech >= VAD_THRESHOLD;
-            let voiced = likely && above_floor && low > 0.3 && crest < 0.6 && periodic;
-            // The hiss of an "s" or "sh" can come 150 ms before its vowel, longer than the
-            // gate's lead-in. Unlike clicks and breaths it is steady, predictable and
-            // almost all above 4 kHz.
-            let sibilant = likely && above_floor && low < 0.15 && crest < 0.45 && residual < 0.05;
-            self.speech = Some((voiced || sibilant) && !attack && self.transient <= 1);
-            self.transient = if attack { 2 } else { self.transient.saturating_sub(1) };
-        } else {
-            self.denoiser = None;
-            self.speech = None;
-            self.transient = 0;
-            self.noise_floor_db = None;
-            self.silent_frames = 0;
-            self.level_avg = 0.0;
-            self.steady_frames = 0;
         }
         scale(frame, input_gain());
         let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
@@ -496,6 +531,136 @@ impl Processing {
             }
         }
         raised
+    }
+
+    fn reset_speech_tracking(&mut self) {
+        self.speech = None;
+        self.transient = 0;
+        self.noise_floor_db = None;
+        self.silent_frames = 0;
+        self.level_avg = 0.0;
+        self.steady_frames = 0;
+    }
+
+    fn measure_voice_frame(&mut self, frame: &Frame, raised: f32) -> (bool, f32, f32, f32, bool) {
+        /// Speech must sit at least this far above the steady background floor (dB).
+        const ABOVE_FLOOR_DB: f32 = 5.0;
+        // Measure before denoising. Track the microphone's AC floor (discounting AGC)
+        // so a constant, ramping or stepping fan stays closed while speech opens at once.
+        let level = (ac_level_db(frame) - raised).max(-100.0);
+        let floor = if level <= -90.0 {
+            self.silent_frames = self.silent_frames.saturating_add(1);
+            self.steady_frames = 0;
+            if self.silent_frames >= 5 { Some(level) } else { self.noise_floor_db }
+        } else {
+            self.silent_frames = 0;
+            if self.noise_floor_db.is_none() {
+                self.level_avg = level;
+                self.steady_frames = 0;
+            } else {
+                if (level - self.level_avg).abs() < 2.0 {
+                    self.steady_frames = self.steady_frames.saturating_add(1);
+                } else {
+                    self.steady_frames = 0;
+                }
+                self.level_avg += 0.15 * (level - self.level_avg);
+            }
+            let floor_rise = if self.steady_frames >= 40 {
+                1.0
+            } else if self.speech == Some(true) {
+                0.02
+            } else {
+                0.1
+            };
+            Some(self.noise_floor_db.map_or(level, |prev| level.min(prev + floor_rise)))
+        };
+        self.noise_floor_db = floor;
+        let above_floor = floor.is_some_and(|floor| level > floor + ABOVE_FLOOR_DB);
+        let residual = prediction_error(frame);
+        let (crest, low, periodic) = voice_features(frame);
+        (above_floor, residual, crest, low, periodic)
+    }
+
+    fn run_nnnoiseless_hops(&mut self, frame: &mut Frame) -> f32 {
+        const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        let denoiser = self
+            .denoiser
+            .get_or_insert_with(nnnoiseless::DenoiseState::new);
+        // RNNoise works on 16-bit-scaled samples ([-32768, 32767]).
+        let mut input = [0.0f32; HOP];
+        let mut output = [0.0f32; HOP];
+        let mut speech = 0.0f32;
+        for hop in frame.chunks_exact_mut(HOP) {
+            for (scaled, &sample) in input.iter_mut().zip(hop.iter()) {
+                *scaled = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0) * 32_767.0
+                } else {
+                    0.0
+                };
+            }
+            // (Its voice activity estimate comes with the denoising, at no extra cost.)
+            speech = speech.max(denoiser.process_frame(&mut output, &input));
+            for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
+                *sample = if denoised.is_finite() {
+                    (denoised / 32_767.0).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        speech
+    }
+
+    fn update_speech_verdict(
+        &mut self,
+        likely: bool,
+        above_floor: bool,
+        residual: f32,
+        crest: f32,
+        low: f32,
+        periodic: bool,
+    ) {
+        // A voice is pitched, mostly below 2 kHz, above the steady background floor,
+        // and not a sudden broadband click. Only that opens the gate: RNNoise alone
+        // also calls key strikes, breaths and steady fans speech.
+        let attack = residual > 0.25 && crest > 0.45;
+        let voiced = likely && above_floor && low > 0.3 && crest < 0.6 && periodic;
+        // The hiss of an "s" or "sh" can come 150 ms before its vowel, longer than the
+        // gate's lead-in. Unlike clicks and breaths it is steady, predictable and
+        // almost all above 4 kHz.
+        let sibilant = likely && above_floor && low < 0.15 && crest < 0.45 && residual < 0.05;
+        self.speech = Some((voiced || sibilant) && !attack && self.transient <= 1);
+        self.transient = if attack { 2 } else { self.transient.saturating_sub(1) };
+    }
+
+    fn apply_nnnoiseless(&mut self, frame: &mut Frame, raised: f32) {
+        /// Voice activity threshold for RNNoise's per-hop estimate.
+        const VAD_THRESHOLD: f32 = 0.5;
+        let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
+        let speech = self.run_nnnoiseless_hops(frame);
+        self.update_speech_verdict(
+            speech.is_finite() && speech >= VAD_THRESHOLD,
+            above_floor,
+            residual,
+            crest,
+            low,
+            periodic,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_failed_deep_filter(&mut self) {
+        self.deep_filter = Some(Box::new(crate::deep_filter::DeepFilterRunner::failed_stub()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_fallback_denoiser(&self) -> bool {
+        self.denoiser.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_sonora_ns(&self) -> bool {
+        self.sonora_ns.is_some()
     }
 
     /// Use the processing state for this frame, even if the setting changed meanwhile.
@@ -750,6 +915,7 @@ mod tests {
             voices: 0.75,
             streams: -1.0,
             voice_isolation: true,
+            noise_suppression: None,
             echo_cancellation: true,
             automatic_gain_control: true,
             listen_to_mic: true,
@@ -793,6 +959,34 @@ mod tests {
         set_push_to_talk(None);
         set_audio_settings(&AudioSettings { input_sensitivity_db: -20.0, ..AudioSettings::default() });
         assert_eq!(speaking_threshold_db(), -20);
+        set_audio_settings(&AudioSettings::default());
+    }
+
+    #[test]
+    fn deep_noise_suppression_bypasses_sonora_ns_and_falls_back_to_nnnoiseless() {
+        let _serial = test_serial();
+        let mut processing = Processing::default();
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            noise_suppression: Some(NoiseSuppressionBackend::Standard),
+            ..Default::default()
+        });
+        assert_eq!(active_noise_suppression(), NoiseSuppressionBackend::Standard);
+        processing.apply(&mut [0.05; 960]);
+        assert!(processing.has_sonora_ns());
+        assert!(!processing.has_fallback_denoiser());
+
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            noise_suppression: Some(NoiseSuppressionBackend::DeepNoiseSuppression),
+            ..Default::default()
+        });
+        assert_eq!(active_noise_suppression(), NoiseSuppressionBackend::DeepNoiseSuppression);
+        assert!(automatic_sensitivity());
+        processing.inject_failed_deep_filter();
+        processing.apply(&mut [0.05; 960]);
+        assert!(!processing.has_sonora_ns(), "sonora-ns must be bypassed during DeepNoiseSuppression");
+        assert!(processing.has_fallback_denoiser(), "failed DeepFilterNet3 falls back to nnnoiseless");
         set_audio_settings(&AudioSettings::default());
     }
 

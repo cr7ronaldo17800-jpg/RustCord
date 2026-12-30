@@ -490,6 +490,35 @@ pub enum InputProfile {
     Custom,
 }
 
+/// Explicit noise-suppression backend selection persisted in `voice.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NoiseSuppressionMode {
+    Off,
+    Standard,
+    VoiceIsolation,
+    DeepNoiseSuppression,
+}
+
+impl NoiseSuppressionMode {
+    pub fn to_voice(self) -> voice::NoiseSuppressionBackend {
+        match self {
+            Self::Off => voice::NoiseSuppressionBackend::Off,
+            Self::Standard => voice::NoiseSuppressionBackend::Standard,
+            Self::VoiceIsolation => voice::NoiseSuppressionBackend::VoiceIsolation,
+            Self::DeepNoiseSuppression => voice::NoiseSuppressionBackend::DeepNoiseSuppression,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Standard => "Standard",
+            Self::VoiceIsolation => "RNNoise",
+            Self::DeepNoiseSuppression => "DeepFilterNet3",
+        }
+    }
+}
+
 /// Voice & Video choices, saved in `<config>/voice.json` (per device, like Discord's).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -511,6 +540,9 @@ pub struct VoicePrefs {
     /// Noise suppression: the Voice Isolation profile, or Custom's switch. Without it, and
     /// without `studio`, the call's Noise Suppression switch was turned off.
     pub voice_isolation: bool,
+    /// Optional explicit noise-suppression backend (`Off`, `Standard`, `VoiceIsolation`,
+    /// or `DeepNoiseSuppression`). `None` derives from `voice_isolation` for compatibility.
+    pub noise_suppression_mode: Option<NoiseSuppressionMode>,
     /// Input profile: Studio, an open microphone. Stored by itself, so only picking it opens
     /// the microphone, not turning noise suppression off (now, or before Studio was open).
     pub studio: bool,
@@ -660,6 +692,7 @@ impl Default for VoicePrefs {
             streams_volume: 100.0,
             leave_when_alone: true,
             voice_isolation: true,
+            noise_suppression_mode: None,
             studio: false,
             automatic_gain_control: true,
             echo_cancellation: true,
@@ -870,6 +903,11 @@ impl VoicePrefs {
         self.studio = profile == InputProfile::Studio;
         if !self.custom_profile {
             self.voice_isolation = profile == InputProfile::VoiceIsolation;
+            self.noise_suppression_mode = Some(match profile {
+                InputProfile::VoiceIsolation => NoiseSuppressionMode::VoiceIsolation,
+                InputProfile::Studio => NoiseSuppressionMode::Off,
+                InputProfile::Custom => NoiseSuppressionMode::VoiceIsolation,
+            });
         }
     }
 
@@ -877,6 +915,29 @@ impl VoicePrefs {
     fn set_noise_suppression(&mut self, on: bool) {
         self.voice_isolation = on;
         self.studio = false;
+        self.noise_suppression_mode = Some(if on {
+            NoiseSuppressionMode::VoiceIsolation
+        } else {
+            NoiseSuppressionMode::Off
+        });
+    }
+
+    /// The effective noise-suppression backend in use right now.
+    pub fn effective_noise_suppression(&self) -> NoiseSuppressionMode {
+        self.noise_suppression_mode.unwrap_or(if self.voice_isolation {
+            NoiseSuppressionMode::VoiceIsolation
+        } else {
+            NoiseSuppressionMode::Off
+        })
+    }
+
+    /// Explicitly pick a noise-suppression backend.
+    pub fn set_noise_suppression_mode(&mut self, mode: NoiseSuppressionMode) {
+        self.noise_suppression_mode = Some(mode);
+        self.voice_isolation = mode != NoiseSuppressionMode::Off;
+        if mode != NoiseSuppressionMode::Off {
+            self.studio = false;
+        }
     }
 
     /// The input sensitivity slider is what decides now (not an open microphone, nor automatic).
@@ -910,6 +971,7 @@ impl VoicePrefs {
             voices: self.voices_volume / 100.0,
             streams: self.streams_volume / 100.0,
             voice_isolation: self.voice_isolation,
+            noise_suppression: Some(self.effective_noise_suppression().to_voice()),
             echo_cancellation: if self.custom_profile { self.echo_cancellation } else { self.voice_isolation },
             automatic_gain_control: if self.custom_profile { self.automatic_gain_control } else { self.voice_isolation },
             listen_to_mic: self.listen_to_mic,
@@ -1686,6 +1748,17 @@ impl RustCord {
         use rencord::plugins::volume_booster::{ID, highest};
         let limit = self.rencord.enabled(ID).map_or(200, |p| highest(&p.settings.text("highestVolume")));
         voice::set_volume_limit(limit);
+        let dfn = self.deep_noise_suppression().unwrap_or_default();
+        let dfn_plugin_on = self.deep_noise_suppression().is_some_and(|o| o.enabled);
+        let dfn_mode_on = self.voice_ui.prefs.effective_noise_suppression() == NoiseSuppressionMode::DeepNoiseSuppression;
+        voice::set_deep_noise_suppression(&voice::DeepNoiseSuppressionConfig {
+            enabled: dfn_plugin_on || dfn_mode_on,
+            atten_lim_db: dfn.atten_limit_db,
+            post_filter: dfn.post_filter,
+            model_path: dfn.model_path,
+        });
+        let respect_mute = self.soundboard_anywhere().map_or(true, |o| o.respect_mute);
+        voice::set_respect_self_mute(respect_mute);
     }
 
     /// Set someone's "User Volume" (percent); applied to the call at once, saved on `save`.
@@ -1830,7 +1903,9 @@ impl RustCord {
     fn noise_suppression_popout(&mut self, ctx: &egui::Context, button: Rect) {
         let t = self.theme.clone();
         let strong = bold_font(14.0);
-        let mut on = self.voice_ui.prefs.voice_isolation;
+        let current_mode = self.voice_ui.prefs.effective_noise_suppression();
+        let mut on = current_mode != NoiseSuppressionMode::Off;
+        let mut picked_mode: Option<NoiseSuppressionMode> = None;
         // Like Discord's, a test in the call deafens you. Undeafening ends
         // the test; a test that ends by itself undeafens you.
         let mut testing = self.voice_ui.mic_testing();
@@ -1857,6 +1932,28 @@ impl RustCord {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::ui::toggle_switch(ui, &mut on, &t));
                     });
                     ui.label(RichText::new(crate::i18n::tr(NOISE_TEXT)).size(14.0).color(t.text_normal));
+                    // Quick backend switcher matching RustCord's egui style.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for mode in [
+                            NoiseSuppressionMode::Off,
+                            NoiseSuppressionMode::Standard,
+                            NoiseSuppressionMode::VoiceIsolation,
+                            NoiseSuppressionMode::DeepNoiseSuppression,
+                        ] {
+                            let selected = current_mode == mode;
+                            let btn = if selected {
+                                crate::ui::button::Button::primary(mode.label())
+                            } else {
+                                crate::ui::button::Button::secondary(mode.label())
+                            }
+                            .size(crate::ui::button::Size::Sm)
+                            .show(ui, &t);
+                            if btn.clicked() && !selected {
+                                picked_mode = Some(mode);
+                            }
+                        }
+                    });
                     ui.label(RichText::new(crate::i18n::tr("Mic Test")).font(strong.clone()).color(t.header_primary));
                     ui.horizontal(|ui| {
                         let mut r = crate::ui::button::Button::secondary(if testing { "Stop" } else { "Test" }).size(crate::ui::button::Size::Sm).show(ui, &t);
@@ -1871,14 +1968,41 @@ impl RustCord {
                         ui.label(RichText::new(crate::ui::mic_notice::test_text(problem)).size(12.0).color(t.danger));
                     }
                     ui.label(RichText::new(crate::i18n::tr("Powered by")).font(strong.clone()).color(t.header_primary));
-                    ui.label(RichText::new("RNNoise").size(14.0).color(t.text_normal));
+                    let powered = match current_mode {
+                        NoiseSuppressionMode::Off => "Off",
+                        NoiseSuppressionMode::Standard => "WebRTC (sonora-ns)",
+                        NoiseSuppressionMode::VoiceIsolation => "RNNoise",
+                        NoiseSuppressionMode::DeepNoiseSuppression => match voice::deep_filter_status() {
+                            voice::DeepFilterStatus::Loading => "DeepFilterNet3 (loading…)",
+                            voice::DeepFilterStatus::Fallback => "RNNoise (DeepFilterNet3 fallback)",
+                            _ => "DeepFilterNet3",
+                        },
+                    };
+                    ui.label(RichText::new(powered).size(14.0).color(t.text_normal));
                 });
             });
         if testing {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        if on != self.voice_ui.prefs.voice_isolation {
-            self.voice_ui.set_voice_isolation(on);
+        if let Some(mode) = picked_mode {
+            self.voice_ui.prefs.set_noise_suppression_mode(mode);
+            self.voice_ui.changed();
+            self.apply_audio_plugins();
+        } else if on != (current_mode != NoiseSuppressionMode::Off) {
+            if on {
+                let target = if self.deep_noise_suppression().is_some_and(|o| o.enabled) {
+                    NoiseSuppressionMode::DeepNoiseSuppression
+                } else {
+                    NoiseSuppressionMode::VoiceIsolation
+                };
+                self.voice_ui.prefs.set_noise_suppression_mode(target);
+                self.voice_ui.changed();
+                self.apply_audio_plugins();
+            } else {
+                self.voice_ui.prefs.set_noise_suppression_mode(NoiseSuppressionMode::Off);
+                self.voice_ui.changed();
+                self.apply_audio_plugins();
+            }
         }
         if toggle_test {
             if testing {
@@ -2395,14 +2519,21 @@ impl RustCord {
             p.hline(text.x_range(), text.bottom() - 1.0, Stroke::new(1.0_f32, fg));
         }
         let open_view = lresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open the call")).clicked();
-        // Voice isolation, then hang up.
-        let iso_on = self.voice_ui.prefs.voice_isolation;
+        // Voice isolation / DeepFilterNet3, then hang up.
+        let ns_mode = self.voice_ui.prefs.effective_noise_suppression();
+        let iso_on = ns_mode != NoiseSuppressionMode::Off;
         let iso = Rect::from_center_size(pos2(rect.right() - 52.0, rect.center().y), vec2(32.0, 32.0));
         let iresp = ui.interact(iso, egui::Id::new("voice_isolation_toggle"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if iresp.hovered() {
             ui.painter().rect_filled(iso, 6.0, t.bg_hover);
         }
-        let ic = if iresp.hovered() { t.header_primary } else { t.interactive_normal };
+        let ic = if ns_mode == NoiseSuppressionMode::DeepNoiseSuppression {
+            VOICE_GREEN
+        } else if iresp.hovered() {
+            t.header_primary
+        } else {
+            t.interactive_normal
+        };
         ui.painter().text(iso.center(), Align2::CENTER_CENTER, WAVEFORM, icon_font(16.0), ic);
         if !iso_on {
             ui.painter().line_segment([iso.center() + vec2(-8.0, -8.0), iso.center() + vec2(8.0, 8.0)], Stroke::new(2.0_f32, ic));
@@ -2871,7 +3002,8 @@ mod tests {
         p.set_noise_suppression(false);
         assert!(!p.audio().open_mic && p.manual_sensitivity());
         p.set_noise_suppression(true);
-        assert_eq!(p, before);
+        assert_eq!(p.voice_isolation, before.voice_isolation);
+        assert_eq!(p.effective_noise_suppression(), NoiseSuppressionMode::VoiceIsolation);
         // Studio is picked, and survives a restart; the switch leaves it for good.
         p.set_input_profile(InputProfile::Studio);
         p = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();

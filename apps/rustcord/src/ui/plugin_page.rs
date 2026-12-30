@@ -161,8 +161,18 @@ impl RustCord {
             self.switch_plugin(i, on);
         }
         for (i, key, value) in asked.changes {
-            if self.rencord.entries().get(i).is_some_and(|e| e.meta.id == rencord::plugins::custom_rpc::ID) {
+            let entry_id = self.rencord.entries().get(i).map(|e| e.meta.id);
+            if entry_id == Some(rencord::plugins::custom_rpc::ID) {
                 custom_rpc_changed = true;
+            }
+            if entry_id == Some(rencord::plugins::deep_noise_suppression::ID) && key == "enabled" {
+                if matches!(value, SettingValue::Bool(true)) {
+                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression);
+                    self.voice_ui.changed();
+                } else if self.voice_ui.prefs.effective_noise_suppression() == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression {
+                    self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
+                    self.voice_ui.changed();
+                }
             }
             self.rencord.set_setting(i, key, value);
         }
@@ -184,6 +194,16 @@ impl RustCord {
         // (Switched off, the Spotify player forgets what it showed.)
         if !on && id == rencord::plugins::spotify_controls::ID {
             self.spotify_panel = Default::default();
+        }
+        if id == rencord::plugins::deep_noise_suppression::ID {
+            let dfn_on = on && self.deep_noise_suppression().is_some_and(|o| o.enabled);
+            if dfn_on {
+                self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression);
+                self.voice_ui.changed();
+            } else if self.voice_ui.prefs.effective_noise_suppression() == crate::voice_call::NoiseSuppressionMode::DeepNoiseSuppression {
+                self.voice_ui.prefs.set_noise_suppression_mode(crate::voice_call::NoiseSuppressionMode::VoiceIsolation);
+                self.voice_ui.changed();
+            }
         }
         self.apply_audio_plugins();
         if id == rencord::plugins::custom_rpc::ID {

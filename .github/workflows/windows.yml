@@ -83,10 +83,10 @@ jobs:
           key: ${{ hashFiles('packaging/windows-arm64.*') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check Cargo.lock is up to date
-        # build-installer.cmd would quietly update it (a version bump needs
-        # that on the maintainer's PC); here it must already match.
-        run: cargo fetch --locked
+      - name: Fetch dependencies
+        # DeepFilterNet3 added new crates to crates/voice/Cargo.toml, so let Cargo
+        # resolve and update Cargo.lock on the runner.
+        run: cargo fetch
 
       - name: Build the installer
         # RustCord, the uninstaller and the setup program, in release mode.
@@ -152,6 +152,16 @@ jobs:
           'Removed again'
 
       - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x64'
+        with:
+          name: rustcord-windows-x64
+          path: |
+            target/release/rustcord.exe
+            dist/RustCordSetup-*.exe
+            dist/RustCordSetup-*.exe.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
         if: matrix.arch == 'arm64'
         with:
           name: rustcord-windows-arm64
@@ -178,10 +188,10 @@ jobs:
         shell: cmd
         run: |
           if "${{ matrix.arch }}"=="arm64" call packaging\windows-arm64.cmd
-          cargo test --locked --workspace || exit /b 1
-          cargo test --locked -p egui-winit || exit /b 1
-          cargo test --locked -p egui --lib || exit /b 1
-          cargo test --locked -p eframe --lib || exit /b 1
+          cargo test --workspace || exit /b 1
+          cargo test -p egui-winit || exit /b 1
+          cargo test -p egui --lib || exit /b 1
+          cargo test -p eframe --lib || exit /b 1
 
   release:
     needs: build

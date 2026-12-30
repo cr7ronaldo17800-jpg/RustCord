@@ -48,6 +48,7 @@ mod past_effects;
 mod capture;
 mod congestion;
 mod crypto;
+mod deep_filter;
 mod echo;
 mod health;
 mod jitter;
@@ -105,10 +106,16 @@ pub use ogg_opus::{OPUS_RATE, OggOpus};
 pub use regions::{RegionLatency, RegionServers, rank_regions};
 pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
+pub use deep_filter::{
+    BUNDLED_MODEL_SHA256, DeepFilterStatus, DeepNoiseSuppressionConfig, deep_filter_status,
+    deep_noise_suppression, set_deep_noise_suppression,
+};
+pub use mic_sound::{respect_self_mute, set_respect_self_mute};
 pub use settings::{
-    AudioDevice, AudioDevices, AudioSettings, MicTest, MicTestProblem, audio_devices, audio_settings,
-    set_audio_settings, set_fullscreen_fix, set_held_mute, set_macos_cameras, set_push_to_talk,
-    set_takes_nv12, set_video_hardware_acceleration, video_hardware_acceleration,
+    AudioDevice, AudioDevices, AudioSettings, MicTest, MicTestProblem, NoiseSuppressionBackend,
+    active_noise_suppression, audio_devices, audio_settings, set_audio_settings, set_fullscreen_fix,
+    set_held_mute, set_macos_cameras, set_push_to_talk, set_takes_nv12,
+    set_video_hardware_acceleration, video_hardware_acceleration,
 };
 
 /// The browser user agent voice sockets open with (the app's, set once at
@@ -342,10 +349,31 @@ impl VoiceHandle {
     /// sound cut off by muting is not resumed. False when the call has no audio or too many
     /// sounds wait.
     pub fn play_mic_sound(&self, sound: Arc<[f32]>) -> bool {
+        self.play_mic_sound_with_mode(sound, false)
+    }
+
+    /// Play a soundboard sound into your outgoing voice, optionally replacing active
+    /// injected sounds (`allow_overlap = false`).
+    pub fn play_mic_sound_with_mode(&self, sound: Arc<[f32]>, replace: bool) -> bool {
         self.shared
             .lock_audio()
             .as_ref()
-            .is_some_and(|audio| audio.play_mic_sound(sound))
+            .is_some_and(|audio| audio.play_mic_sound_with_mode(sound, replace))
+    }
+
+    /// Immediately clear the soundboard injection ring buffer and stop active sounds.
+    pub fn stop_mic_sound(&self) {
+        if let Some(audio) = self.shared.lock_audio().as_ref() {
+            audio.stop_mic_sound();
+        }
+    }
+
+    /// Tell the audio worker whether the server muted or suppressed you (distinct from
+    /// self-mute; always blocks soundboard injection).
+    pub fn set_server_muted(&self, server_muted: bool) {
+        if let Some(audio) = self.shared.lock_audio().as_ref() {
+            audio.set_server_muted(server_muted);
+        }
     }
 
     /// Capture another application's live playback (named as [`stream_audio_apps`] lists it)

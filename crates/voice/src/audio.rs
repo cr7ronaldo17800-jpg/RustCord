@@ -67,6 +67,8 @@ const RECOVERY_PATIENCE: Duration = Duration::from_secs(5);
 pub(crate) struct Gate {
     ready: AtomicBool,
     muted: AtomicBool,
+    /// Server-muted or suppressed (distinct from self-mute, never bypassed by soundboard).
+    server_muted: AtomicBool,
     /// Push to Mute's shortcut is held.
     held_mute: AtomicBool,
     deafened: AtomicBool,
@@ -99,6 +101,7 @@ impl Default for Gate {
         Self {
             ready: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            server_muted: AtomicBool::new(false),
             held_mute: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -270,10 +273,25 @@ impl Audio {
     /// Play `sound` (mono 48 kHz, its volume applied) into the outgoing voice; false if too
     /// many sounds wait already. See `mic_sound.rs`.
     pub fn play_mic_sound(&self, sound: crate::mic_sound::MicSound) -> bool {
+        self.play_mic_sound_with_mode(sound, false)
+    }
+    /// Play `sound` into the outgoing voice, optionally replacing active injected sounds.
+    pub fn play_mic_sound_with_mode(&self, sound: crate::mic_sound::MicSound, replace: bool) -> bool {
         self.sounds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .play(sound)
+            .play_with_mode(sound, replace)
+    }
+    /// Stop all active and queued injected soundboard sounds immediately.
+    pub fn stop_mic_sound(&self) {
+        self.sounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_all();
+    }
+    /// Mark whether the server muted/suppressed this user (always blocks soundboard injection).
+    pub fn set_server_muted(&self, server_muted: bool) {
+        self.gate.server_muted.store(server_muted, Ordering::Release);
     }
     /// Queue live application audio (mono 48 kHz, volume applied) for the outgoing voice.
     /// While the call isn't capturing (not ready, muted or deafened) the samples are dropped
@@ -339,6 +357,7 @@ fn worker(
     // Logged once per distinct failure, not once per retry.
     let mut open_error: Option<&'static str> = None;
     let mut mute_turns = 0u64;
+    let mut inject_tick = Instant::now();
     while !gate.stopped.load(Ordering::Acquire) {
         // (Not the mic test, which shows what your microphone picks up.)
         let turns = crate::settings::held_mute_turns();
@@ -579,6 +598,39 @@ fn worker(
             }
         }
         let speaker = crate::settings::output_gain();
+        let allow_muted_inject = !loopback
+            && gate.is_ready()
+            && !gate.deafened.load(Ordering::Acquire)
+            && !gate.server_muted.load(Ordering::Acquire)
+            && !gate.held_mute.load(Ordering::Acquire)
+            && gate.muted.load(Ordering::Acquire)
+            && !crate::mic_sound::respect_self_mute();
+        if !gate.capture() && !loopback {
+            if allow_muted_inject {
+                // Drain any stray mic input without reading or sending it.
+                for _ in 0..QUEUE {
+                    if active.input.pop().is_err() {
+                        break;
+                    }
+                }
+                let now = Instant::now();
+                if sounds.has_audio() && now >= inject_tick {
+                    inject_tick = now + Duration::from_millis(20);
+                    let mut frame = [0.0f32; 960];
+                    if sounds.mix(&mut frame) && capture.try_send(frame).is_err() {
+                        crate::health::count(&crate::health::CAPTURE_DROPPED);
+                    }
+                } else if !sounds.has_audio() && now >= inject_tick + Duration::from_millis(40) {
+                    // Keep `playing()` true briefly so the transport consumes the last frame.
+                    inject_tick = now;
+                    crate::mic_sound::clear_playing();
+                }
+            } else {
+                // Respect self-mute / deafen / server-mute: drop queued sounds so nothing leaks.
+                sounds.stop();
+                inject_tick = Instant::now();
+            }
+        }
         for _ in 0..QUEUE {
             let Ok(mut frame) = active.input.pop() else {
                 break;

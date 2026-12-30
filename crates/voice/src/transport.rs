@@ -1276,12 +1276,16 @@ pub(crate) async fn run(
                 capture_at = now;
                 capture_enabled = enabled;
                 capture_reset = false;
+                let muted_inject = !control.deafened
+                    && !crate::mic_sound::respect_self_mute()
+                    && crate::mic_sound::playing();
+                let send_allowed = enabled && !control.deafened && (!control.muted || muted_inject);
                 let latest = if waiting {
                     capture_pacer.preview(&capture)
                 } else {
-                    capture_pacer.next(&capture, enabled && !control.muted && !control.deafened, stalled)
+                    capture_pacer.next(&capture, send_allowed, stalled)
                 };
-                local_activity = if (enabled || waiting) && !control.muted && !control.deafened && !stalled {
+                local_activity = if (enabled || waiting) && !control.deafened && (!control.muted || muted_inject) && !stalled {
                     let energy = latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s * s).sum());
                     // The speaking indicator follows the send gate; a soundboard sound through
                     // the mic always counts.
@@ -1290,7 +1294,7 @@ pub(crate) async fn run(
                 } else {
                     0
                 };
-                let active = enabled && !control.muted && !control.deafened && latest.is_some();
+                let active = send_allowed && latest.is_some();
                 if active && !speaking_now {
                     json_send(&mut ws, speaking(true, ssrc)).await?;
                     speaking_now = true;

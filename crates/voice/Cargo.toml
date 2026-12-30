@@ -38,6 +38,12 @@ cpal = { version = "=0.18.2", default-features = false }
 # RustCord: "Voice Isolation" noise suppression (pure-Rust RNNoise port, BSD-3-Clause).
 # No default features: those build its command-line tool.
 nnnoiseless = { version = "=0.5.2", default-features = false }
+# RustCord: "Deep Noise Suppression" (DeepFilterNet3 via tract, pure Rust, MIT OR Apache-2.0).
+# No hardcoded AVX2: tract uses portable code and runtime CPU feature detection.
+deep-filter-rt = "0.2.1"
+ndarray = "0.17"
+# SHA-256 verification for cached/custom DeepFilterNet3 model files (already in Cargo.lock).
+sha2 = "0.10"
 # RustCord: "Echo Cancellation" (WebRTC's AEC3 as a pure-Rust port, BSD-3-Clause); no C++
 # or build script.
 sonora = "=0.3.0"
