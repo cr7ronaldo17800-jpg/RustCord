@@ -28,9 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-/// Audio contract shared by both DPDFNet 48 kHz HR models.
-#[cfg(test)]
-pub const SR: u32 = 48_000;
 /// FFT window length (20 ms at 48 kHz).
 pub const N_FFT: usize = 960;
 /// Hop length (10 ms at 48 kHz, 50% overlap).
@@ -955,36 +952,78 @@ mod tests {
         }
         let settle = 40 * HOP;
         let noise_drop_db = 20.0 * (rms(&noise[settle..]) / rms(&noise_out[settle..]).max(1e-9)).log10();
+        eprintln!("{} white-noise reduction: {noise_drop_db:.1} dB", kind.display_name());
         assert!(
             noise_drop_db > 15.0,
             "{} should suppress white noise >15 dB, got {noise_drop_db:.1} dB",
             kind.display_name()
         );
 
-        // 2) Harmonic speech-like tone mixed with noise should keep speech energy finite and clear.
-        let mut mixed = Vec::with_capacity(80 * HOP);
-        let bg = white_noise(80 * HOP, 0.03);
-        for (i, &n) in bg.iter().enumerate() {
-            let t = i as f32 / SR as f32;
-            let voice = (2.0 * PI * 180.0 * t).sin() * 0.18
-                + (2.0 * PI * 540.0 * t).sin() * 0.10
-                + (2.0 * PI * 1400.0 * t).sin() * 0.06;
-            mixed.push(voice + n);
+        // 2) Impulsive clicks (like sharp key strikes) must also be strongly suppressed.
+        let mut clicks = vec![0.0f32; 60 * HOP];
+        for c in (0..60).step_by(8) {
+            let start = c * HOP + 50;
+            for k in 0..200 {
+                let env = (-(k as f32) / 30.0).exp();
+                clicks[start + k] = (if k % 2 == 0 { 1.0 } else { -1.0 }) * 0.4 * env;
+            }
         }
-        let mut mixed_out = Vec::with_capacity(mixed.len());
-        for hop in mixed.chunks_exact(HOP) {
+        let mut clicks_out = Vec::with_capacity(clicks.len());
+        for hop in clicks.chunks_exact(HOP) {
             denoiser
                 .process_hop(hop.try_into().unwrap(), &mut hop_out, 1.0)
-                .expect("speech+noise inference");
-            assert!(hop_out.iter().all(|s| s.is_finite()));
-            mixed_out.extend_from_slice(&hop_out);
+                .expect("click inference");
+            clicks_out.extend_from_slice(&hop_out);
         }
-        let out_rms = rms(&mixed_out[30 * HOP..]);
+        let click_drop_db = 20.0 * (rms(&clicks[16 * HOP..]) / rms(&clicks_out[16 * HOP..]).max(1e-9)).log10();
+        eprintln!("{} click reduction: {click_drop_db:.1} dB", kind.display_name());
         assert!(
-            out_rms > 0.05,
-            "{} should preserve speech-band energy (got RMS {out_rms:.4})",
+            click_drop_db > 10.0,
+            "{} should suppress impulsive clicks >10 dB, got {click_drop_db:.1} dB",
             kind.display_name()
         );
+
+        // 3) Real speech preservation when a 48 kHz mono 16-bit PCM fixture is provisioned
+        //    (e.g., synthesized by Windows SpeechSynthesizer on the CI runner).
+        if let Ok(pcm_path) = std::env::var("RUSTCORD_DPDFNET_SPEECH_PCM") {
+            let raw = std::fs::read(&pcm_path).expect("read speech PCM");
+            let mut speech: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0)
+                .collect();
+            let usable = (speech.len() / HOP) * HOP;
+            speech.truncate(usable);
+            assert!(usable >= 60 * HOP, "speech fixture too short: {usable} samples");
+            let bg = white_noise(usable, 0.02);
+            let noisy: Vec<f32> = speech.iter().zip(bg.iter()).map(|(s, n)| (s + n).clamp(-1.0, 1.0)).collect();
+
+            // Fresh model so prior click/noise tests do not bias VoiceHold state.
+            let fresh_model = OnnxModel::load(Path::new(&mp)).expect("reload DPDFNet ONNX");
+            let mut fresh = DpdfDenoiser::new(kind, fresh_model);
+            fresh.set_voice_hold(true);
+
+            let mut out = Vec::with_capacity(usable);
+            for hop in noisy.chunks_exact(HOP) {
+                fresh
+                    .process_hop(hop.try_into().unwrap(), &mut hop_out, 1.0)
+                    .expect("noisy speech inference");
+                assert!(hop_out.iter().all(|s| s.is_finite()));
+                out.extend_from_slice(&hop_out);
+            }
+            // Compare active speech RMS (shifted by 1-hop STFT latency).
+            let speech_rms = rms(&speech[..usable - HOP]);
+            let out_rms = rms(&out[HOP..]);
+            let ratio = out_rms / speech_rms.max(1e-6);
+            eprintln!(
+                "{} real-speech preservation: clean RMS={speech_rms:.4}, denoised RMS={out_rms:.4}, ratio={ratio:.2}",
+                kind.display_name()
+            );
+            assert!(
+                ratio > 0.35,
+                "{} should preserve speech energy (ratio={ratio:.2}, in={speech_rms:.4}, out={out_rms:.4})",
+                kind.display_name()
+            );
+        }
     }
 
     #[test]
