@@ -1817,6 +1817,7 @@ impl RustCord {
             pause_gate,
             far_voice_threshold_db: dfn_saved.far_voice_db,
             studio_polish: dfn_saved.studio_polish,
+            auto_downshift: dfn_saved.auto_downshift,
         });
         let respect_mute = self.soundboard_anywhere().map_or(true, |o| o.respect_mute);
         voice::set_respect_self_mute(respect_mute);

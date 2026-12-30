@@ -85,6 +85,12 @@ impl Plugin for DeepNoiseSuppression {
                 "Subtle broadcast warmth EQ (+1.5 dB @ 120 Hz, -2 dB @ 250 Hz, +2 dB @ 3.2 kHz) and gentle 3:1 soft-knee vocal compressor.",
                 true,
             ),
+            SettingDef::bool(
+                "autoDownshift",
+                "Auto-switch to DPDFNet-2 on high CPU",
+                "Off by default so your chosen engine stays locked permanently. Turn on to automatically step down from DPDFNet-8 to DPDFNet-2 if inference exceeds 7.5 ms/frame.",
+                false,
+            ),
             SettingDef::number(
                 "attenLimitDb",
                 "DeepFilterNet3 Attenuation Limit (dB)",
@@ -177,6 +183,7 @@ pub struct Options {
     pub pause_gate: GateChoice,
     pub far_voice_db: f32,
     pub studio_polish: bool,
+    pub auto_downshift: bool,
     pub atten_limit_db: f32,
     pub post_filter: bool,
     pub model_path: Option<String>,
@@ -191,6 +198,7 @@ impl Default for Options {
             pause_gate: GateChoice::Gentle,
             far_voice_db: -40.0,
             studio_polish: true,
+            auto_downshift: false,
             atten_limit_db: 100.0,
             post_filter: false,
             model_path: None,
@@ -226,6 +234,7 @@ impl Options {
             pause_gate: GateChoice::from_setting(&s.text("pauseGate")),
             far_voice_db,
             studio_polish: s.bool("studioPolish"),
+            auto_downshift: s.bool("autoDownshift"),
             atten_limit_db,
             post_filter: s.bool("postFilter"),
             model_path,
@@ -256,6 +265,7 @@ mod tests {
         s.set("pauseGate", SettingValue::Text("strong".into()));
         s.set("farVoiceDb", SettingValue::Number(-5.0));
         s.set("studioPolish", SettingValue::Bool(false));
+        s.set("autoDownshift", SettingValue::Bool(true));
         s.set("attenLimitDb", SettingValue::Number(2.0));
         s.set("postFilter", SettingValue::Bool(true));
         s.set("modelPath", SettingValue::Text("  /models/dfn3  ".into()));
@@ -266,6 +276,7 @@ mod tests {
         assert_eq!(opts.pause_gate, GateChoice::Strong);
         assert_eq!(opts.far_voice_db, -15.0);
         assert!(!opts.studio_polish);
+        assert!(opts.auto_downshift);
         assert_eq!(opts.atten_limit_db, 6.0);
         assert!(opts.post_filter);
         assert_eq!(opts.model_path.as_deref(), Some("/models/dfn3"));

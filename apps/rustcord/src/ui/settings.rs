@@ -4925,6 +4925,19 @@ impl RustCord {
                 self.rencord.set_setting(idx, "studioPolish", rencord::SettingValue::Bool(v));
             }
         }
+        if let Some(v) = toggle_row(
+            ui,
+            t,
+            "Auto-switch to DPDFNet-2 on high CPU",
+            "Off by default so your chosen engine stays locked permanently. Turn on to automatically switch from DPDFNet-8 to DPDFNet-2 if CPU time exceeds 7.5 ms/frame.",
+            cleanup.auto_downshift,
+        ) {
+            cleanup.auto_downshift = v;
+            cleanup_changed = true;
+            if let Some(idx) = plugin_idx {
+                self.rencord.set_setting(idx, "autoDownshift", rencord::SettingValue::Bool(v));
+            }
+        }
         if cleanup_changed {
             voice::set_voice_cleanup(&cleanup);
         }

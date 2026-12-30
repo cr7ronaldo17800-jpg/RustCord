@@ -597,7 +597,13 @@ impl Processing {
                 };
                 let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
                 let runner = self.dpdf.get_or_insert_default();
-                match runner.process(model, frame, cleanup.wet_dry, cleanup.pause_gate != crate::voice_cleanup::PauseGateMode::Off) {
+                match runner.process(
+                    model,
+                    frame,
+                    cleanup.wet_dry,
+                    cleanup.pause_gate != crate::voice_cleanup::PauseGateMode::Off,
+                    cleanup.auto_downshift,
+                ) {
                     Ok(Some(likely)) => {
                         ai_speech_hint = Some(likely);
                         self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);

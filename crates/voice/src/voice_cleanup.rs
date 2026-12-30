@@ -62,6 +62,9 @@ pub struct VoiceCleanupConfig {
     pub far_voice_threshold_db: f32,
     /// Optional broadcast warmth EQ + vocal compressor (`default: true`).
     pub studio_polish: bool,
+    /// Automatically step down from `DPDFNet-8` to `DPDFNet-2` if sustained CPU load
+    /// exceeds 7.5 ms/frame (`default: false` — your chosen engine stays locked).
+    pub auto_downshift: bool,
 }
 
 impl Default for VoiceCleanupConfig {
@@ -71,6 +74,7 @@ impl Default for VoiceCleanupConfig {
             pause_gate: PauseGateMode::Gentle,
             far_voice_threshold_db: -40.0,
             studio_polish: true,
+            auto_downshift: false,
         }
     }
 }
@@ -140,6 +144,7 @@ static WET_DRY: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static PAUSE_GATE_MODE: AtomicU8 = AtomicU8::new(PauseGateMode::Gentle as u8);
 static FAR_VOICE_DB: AtomicU32 = AtomicU32::new((-40.0f32).to_bits());
 static STUDIO_POLISH: AtomicBool = AtomicBool::new(true);
+static AUTO_DOWNSHIFT: AtomicBool = AtomicBool::new(false);
 static RAW_MIC_BYPASS: AtomicBool = AtomicBool::new(false);
 static CLEANUP_STATE: Mutex<VoiceCleanupState> = Mutex::new(VoiceCleanupState::Idle);
 
@@ -155,6 +160,7 @@ pub fn set_voice_cleanup(cfg: &VoiceCleanupConfig) {
     PAUSE_GATE_MODE.store(cfg.pause_gate as u8, Ordering::Release);
     FAR_VOICE_DB.store(db.to_bits(), Ordering::Release);
     STUDIO_POLISH.store(cfg.studio_polish, Ordering::Release);
+    AUTO_DOWNSHIFT.store(cfg.auto_downshift, Ordering::Release);
 }
 
 /// Current 4-stage voice cleanup parameters.
@@ -164,6 +170,7 @@ pub fn voice_cleanup() -> VoiceCleanupConfig {
         pause_gate: PauseGateMode::from_u8(PAUSE_GATE_MODE.load(Ordering::Acquire)),
         far_voice_threshold_db: f32::from_bits(FAR_VOICE_DB.load(Ordering::Acquire)),
         studio_polish: STUDIO_POLISH.load(Ordering::Acquire),
+        auto_downshift: AUTO_DOWNSHIFT.load(Ordering::Acquire),
     }
 }
 
@@ -616,6 +623,7 @@ mod tests {
             pause_gate: PauseGateMode::Strong,
             far_voice_threshold_db: -25.0,
             studio_polish: true,
+            auto_downshift: false,
         });
 
         let mut processing = crate::settings::Processing::default();

@@ -673,8 +673,9 @@ impl DpdfRunner {
         frame: &mut Frame,
         wet_mix: f32,
         voice_hold: bool,
+        auto_downshift: bool,
     ) -> Result<Option<bool>, ()> {
-        if self.active_request != Some(requested) {
+        if self.active_request != Some(requested) || (!auto_downshift && self.auto_downshifted) {
             self.active_request = Some(requested);
             self.auto_downshifted = false;
             self.denoiser = None;
@@ -695,7 +696,7 @@ impl DpdfRunner {
         let mut trigger_downshift = false;
         let mut hops_measured = self.hops_measured;
         let mut ema_ms = self.ema_ms;
-        let mut over_budget = self.over_budget_hops;
+        let mut over_budget = if auto_downshift { self.over_budget_hops } else { 0 };
         let active_kind = denoiser.kind();
 
         let _ = self.frame_buf.process_chunk(frame, |in_hop, out_hop| {
@@ -712,7 +713,7 @@ impl DpdfRunner {
                     if out_db > -55.0 {
                         speech_likely = true;
                     }
-                    if active_kind == DpdfModel::DpdfNet8 && hops_measured > DOWNSHIFT_WARMUP_HOPS {
+                    if auto_downshift && active_kind == DpdfModel::DpdfNet8 && hops_measured > DOWNSHIFT_WARMUP_HOPS {
                         if ema_ms > DOWNSHIFT_THRESHOLD_MS {
                             over_budget = over_budget.saturating_add(1);
                             if over_budget >= DOWNSHIFT_SUSTAIN_HOPS {
@@ -743,7 +744,7 @@ impl DpdfRunner {
             return Err(());
         }
 
-        if trigger_downshift && self.incoming.is_none() && !self.auto_downshifted {
+        if auto_downshift && trigger_downshift && self.incoming.is_none() && !self.auto_downshifted {
             self.auto_downshifted = true;
             log::warn!(
                 "voice cleanup: DPDFNet-8 averaged {ema_ms:.1} ms/frame (>7.5 ms budget); downshifting to DPDFNet-2"
