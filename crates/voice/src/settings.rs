@@ -965,6 +965,14 @@ mod tests {
     #[test]
     fn deep_noise_suppression_bypasses_sonora_ns_and_falls_back_to_nnnoiseless() {
         let _serial = test_serial();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_audio_settings(&AudioSettings::default());
+            }
+        }
+        let _reset = Reset;
+
         let mut processing = Processing::default();
         set_audio_settings(&AudioSettings {
             voice_isolation: true,
@@ -978,6 +986,7 @@ mod tests {
 
         set_audio_settings(&AudioSettings {
             voice_isolation: true,
+            automatic_sensitivity: true,
             noise_suppression: Some(NoiseSuppressionBackend::DeepNoiseSuppression),
             ..Default::default()
         });
@@ -987,7 +996,6 @@ mod tests {
         processing.apply(&mut [0.05; 960]);
         assert!(!processing.has_sonora_ns(), "sonora-ns must be bypassed during DeepNoiseSuppression");
         assert!(processing.has_fallback_denoiser(), "failed DeepFilterNet3 falls back to nnnoiseless");
-        set_audio_settings(&AudioSettings::default());
     }
 
     /// A key strike every 300 ms, or low-pass noise swelling with each breath.

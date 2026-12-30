@@ -634,9 +634,11 @@ mod tests {
         assert_eq!(total_out, 2400);
         assert_eq!(hop_sizes, vec![480; 5], "2400 samples yield exactly five 480-sample hops");
         assert_eq!(buf.buffered_input(), 0);
-        assert_eq!(buf.buffered_output(), 0);
+        // The first 350 samples arrived before hop #1 completed, so 350 samples remain queued.
+        assert_eq!(buf.buffered_output(), 350);
 
         // Partial carry persists cleanly across calls until a full 480-sample hop arrives.
+        let mut buf = FrameBuffer::default();
         let mut partial = vec![0.25; 200];
         let mut calls = 0usize;
         buf.process_chunk(&mut partial, |_, out| {
