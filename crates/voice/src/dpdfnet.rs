@@ -565,7 +565,7 @@ impl Default for DpdfRunner {
 impl DpdfRunner {
     fn start_load(&mut self, model: DpdfModel, downshifted: bool) {
         self.generation = self.generation.wrapping_add(1);
-        let gen = self.generation;
+        let generation = self.generation;
         if !downshifted {
             self.error = None;
             self.auto_downshifted = false;
@@ -596,7 +596,7 @@ impl DpdfRunner {
                 let res = load_dpdfnet_model(model);
                 let _ = tx.push(LoadResult {
                     requested: model,
-                    generation: gen,
+                    generation,
                     downshifted,
                     denoiser: res,
                 });
