@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Audio contract shared by both DPDFNet 48 kHz HR models.
+#[cfg(test)]
 pub const SR: u32 = 48_000;
 /// FFT window length (20 ms at 48 kHz).
 pub const N_FFT: usize = 960;
@@ -38,8 +39,6 @@ pub const HOP: usize = 480;
 pub const FREQ_BINS: usize = N_FFT / 2 + 1;
 /// Interleaved real/imaginary spectrum length (`FREQ_BINS * 2`).
 pub const SPEC_LEN: usize = FREQ_BINS * 2;
-/// Algorithmic delay of the STFT round-trip (10 ms).
-pub const LATENCY_SAMPLES: usize = HOP;
 
 /// VoiceHold ("Stay on My Voice") recurrent state retention constants.
 const HOLD_SILENT_DB: f32 = -75.0;
@@ -202,6 +201,7 @@ impl Analysis {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.ring.fill(0.0);
     }
@@ -241,6 +241,7 @@ impl Synthesis {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.ola.fill(0.0);
     }

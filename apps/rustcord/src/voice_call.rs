@@ -2874,7 +2874,7 @@ mod tests {
     use super::*;
 
     fn voice_ui() -> VoiceUi {
-        VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None }
+        VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, raw_meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None }
     }
 
     #[test]
