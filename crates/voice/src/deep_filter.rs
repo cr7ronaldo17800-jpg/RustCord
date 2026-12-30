@@ -671,7 +671,9 @@ mod tests {
         }
         let bad_hash = "0".repeat(64);
         std::fs::write(dir.join("sha256sums.txt"), format!("{bad_hash}  enc.onnx\n")).unwrap();
-        let err = load_model_dir_verified(&dir).unwrap_err();
+        let err = load_model_dir_verified(&dir)
+            .err()
+            .expect("expected SHA-256 mismatch error");
         assert!(err.contains("SHA-256 mismatch"), "expected hash mismatch error, got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

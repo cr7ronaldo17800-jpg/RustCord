@@ -270,12 +270,8 @@ impl Audio {
         }
         self.thread.unpark();
     }
-    /// Play `sound` (mono 48 kHz, its volume applied) into the outgoing voice; false if too
-    /// many sounds wait already. See `mic_sound.rs`.
-    pub fn play_mic_sound(&self, sound: crate::mic_sound::MicSound) -> bool {
-        self.play_mic_sound_with_mode(sound, false)
-    }
-    /// Play `sound` into the outgoing voice, optionally replacing active injected sounds.
+    /// Play `sound` (mono 48 kHz, its volume applied) into the outgoing voice, optionally
+    /// replacing active injected sounds. See `mic_sound.rs`.
     pub fn play_mic_sound_with_mode(&self, sound: crate::mic_sound::MicSound, replace: bool) -> bool {
         self.sounds
             .lock()

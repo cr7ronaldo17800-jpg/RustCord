@@ -130,6 +130,7 @@ pub(crate) fn channel() -> (Sender, Player) {
 
 impl Sender {
     /// Hand `sound` to the worker (overlapping any active sounds); false if empty or full.
+    #[cfg(test)]
     pub fn play(&mut self, sound: MicSound) -> bool {
         self.play_with_mode(sound, false)
     }
