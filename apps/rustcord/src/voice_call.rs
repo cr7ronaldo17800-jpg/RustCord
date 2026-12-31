@@ -1005,7 +1005,15 @@ impl VoicePrefs {
             voice_isolation: self.voice_isolation,
             noise_suppression: Some(self.effective_noise_suppression().to_voice()),
             echo_cancellation: if self.custom_profile { self.echo_cancellation } else { self.voice_isolation },
-            automatic_gain_control: if self.custom_profile { self.automatic_gain_control } else { self.voice_isolation },
+            // Strictly disable AGC whenever the AI Studio pipeline is active so quiet
+            // room noise and distant voices are never boosted up to full speaking level.
+            automatic_gain_control: if self.effective_noise_suppression().is_neural() {
+                false
+            } else if self.custom_profile {
+                self.automatic_gain_control
+            } else {
+                self.voice_isolation
+            },
             listen_to_mic: self.listen_to_mic,
             input_sensitivity_db: self.input_sensitivity,
             automatic_sensitivity: self.auto_sensitivity(),
@@ -1807,18 +1815,21 @@ impl RustCord {
             post_filter: dfn_saved.post_filter,
             model_path: dfn_saved.model_path,
         });
-        let pause_gate = match dfn_saved.pause_gate {
-            rencord::plugins::deep_noise_suppression::GateChoice::Off => voice::PauseGateMode::Off,
-            rencord::plugins::deep_noise_suppression::GateChoice::Gentle => voice::PauseGateMode::Gentle,
-            rencord::plugins::deep_noise_suppression::GateChoice::Strong => voice::PauseGateMode::Strong,
+        let rejection = match dfn_saved.rejection {
+            rencord::plugins::deep_noise_suppression::RejectionChoice::Off => voice::VoiceRejection::Off,
+            rencord::plugins::deep_noise_suppression::RejectionChoice::Medium => voice::VoiceRejection::Medium,
+            rencord::plugins::deep_noise_suppression::RejectionChoice::Aggressive => voice::VoiceRejection::Aggressive,
+            rencord::plugins::deep_noise_suppression::RejectionChoice::Strict => voice::VoiceRejection::Strict,
         };
         voice::set_voice_cleanup(&voice::VoiceCleanupConfig {
             wet_dry: dfn_saved.wet_dry,
-            pause_gate,
-            far_voice_threshold_db: dfn_saved.far_voice_db,
+            rejection,
+            close_mic_threshold_db: dfn_saved.far_voice_db,
+            dereverb: dfn_saved.dereverb,
             studio_polish: dfn_saved.studio_polish,
             auto_downshift: dfn_saved.auto_downshift,
         });
+        voice::set_calibration_markers(dfn_saved.room_floor_db, dfn_saved.speech_db);
         let respect_mute = self.soundboard_anywhere().map_or(true, |o| o.respect_mute);
         voice::set_respect_self_mute(respect_mute);
     }
@@ -2032,24 +2043,20 @@ impl RustCord {
                         ui.label(RichText::new(crate::ui::mic_notice::test_text(problem)).size(12.0).color(t.danger));
                     }
                     ui.label(RichText::new(crate::i18n::tr("Status")).font(strong.clone()).color(t.header_primary));
-                    let status = voice::voice_cleanup_status();
-                    let status_color = match &status {
-                        voice::VoiceCleanupState::Active { .. } => VOICE_GREEN,
-                        voice::VoiceCleanupState::Error(_) => t.danger,
-                        voice::VoiceCleanupState::Downloading { .. }
-                        | voice::VoiceCleanupState::Loading { .. }
-                        | voice::VoiceCleanupState::AutoSwitched { .. }
-                        | voice::VoiceCleanupState::Fallback { .. } => Color32::from_rgb(0xF0, 0xB2, 0x32),
-                        voice::VoiceCleanupState::Idle => t.text_muted,
-                    };
-                    let status_text = if current_mode == NoiseSuppressionMode::Off {
-                        "Off".to_string()
+                    let (status_text, sev) = if current_mode == NoiseSuppressionMode::Off {
+                        ("Off".to_string(), 0)
                     } else {
-                        status.badge_text()
+                        voice::combined_status_badge()
                     };
-                    ui.label(RichText::new(status_text).size(12.5).color(status_color));
-                    if matches!(status, voice::VoiceCleanupState::Downloading { .. } | voice::VoiceCleanupState::Loading { .. }) {
-                        ctx.request_repaint_after(Duration::from_millis(100));
+                    let status_color = match sev {
+                        3 => VOICE_GREEN,
+                        2 => t.danger,
+                        1 => Color32::from_rgb(0xF0, 0xB2, 0x32),
+                        _ => t.text_muted,
+                    };
+                    ui.label(RichText::new(status_text).size(12.0).color(status_color));
+                    if sev == 1 {
+                        ctx.request_repaint_after(Duration::from_millis(120));
                     }
                 });
             });

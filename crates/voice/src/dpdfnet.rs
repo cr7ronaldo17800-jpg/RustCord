@@ -140,7 +140,7 @@ pub fn init_ort_from(path: &Path) -> Result<bool, String> {
     Ok(installed)
 }
 
-fn ensure_runtime_committed(dylib: &Path) -> Result<(), String> {
+pub(crate) fn ensure_ort_committed(dylib: &Path) -> Result<(), String> {
     if *INIT_DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
         return Ok(());
     }
@@ -382,6 +382,9 @@ impl OnnxModel {
             init_state[erb_sz..erb_sz + spec_sz].copy_from_slice(&spec_init);
         }
 
+        let inputs: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
+        let outputs: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
+        log::info!("voice cleanup: ONNX inputs={inputs:?} outputs={outputs:?} state_size={state_size}");
         Ok(Self {
             session,
             state_size,
@@ -806,7 +809,7 @@ fn load_dpdfnet_model(model: DpdfModel) -> Result<Box<DpdfDenoiser>, String> {
     set_cleanup_state(VoiceCleanupState::Loading {
         model: model.display_name(),
     });
-    ensure_runtime_committed(&runtime_path)?;
+    ensure_ort_committed(&runtime_path)?;
     let onnx = OnnxModel::load(&model_path)?;
     Ok(Box::new(DpdfDenoiser::new(model, onnx)))
 }
@@ -941,22 +944,32 @@ mod tests {
         let mut denoiser = DpdfDenoiser::new(kind, model);
         denoiser.set_voice_hold(true);
 
-        // 1) Pure broadband noise (100 hops = 1.0 s) must be strongly attenuated.
-        let noise = white_noise(100 * HOP, 0.08);
-        let mut noise_out = Vec::with_capacity(noise.len());
+        // 1) Pure broadband noise + pink noise + 120 Hz fan hum must drop >=15 dB.
+        let mut mixed_noise = white_noise(120 * HOP, 0.06);
+        let mut b0 = 0.0f32;
+        for (i, s) in mixed_noise.iter_mut().enumerate() {
+            b0 = 0.94 * b0 + *s * 0.15;
+            let hum = (2.0 * PI * 120.0 * i as f32 / 48_000.0).sin() * 0.04;
+            *s = (*s * 0.5 + b0 + hum).clamp(-1.0, 1.0);
+        }
+        let mut noise_out = Vec::with_capacity(mixed_noise.len());
         let mut hop_out = [0.0f32; HOP];
-        for hop in noise.chunks_exact(HOP) {
+        for hop in mixed_noise.chunks_exact(HOP) {
             denoiser
                 .process_hop(hop.try_into().unwrap(), &mut hop_out, 1.0)
                 .expect("noise inference");
             noise_out.extend_from_slice(&hop_out);
         }
         let settle = 40 * HOP;
-        let noise_drop_db = 20.0 * (rms(&noise[settle..]) / rms(&noise_out[settle..]).max(1e-9)).log10();
-        eprintln!("{} white-noise reduction: {noise_drop_db:.1} dB", kind.display_name());
+        let noise_drop_db =
+            20.0 * (rms(&mixed_noise[settle..]) / rms(&noise_out[settle..]).max(1e-9)).log10();
+        eprintln!(
+            "{} broadband+pink+120Hz hum reduction: {noise_drop_db:.1} dB",
+            kind.display_name()
+        );
         assert!(
-            noise_drop_db > 15.0,
-            "{} should suppress white noise >15 dB, got {noise_drop_db:.1} dB",
+            noise_drop_db >= 15.0,
+            "{} should suppress broadband+pink+hum noise >=15 dB, got {noise_drop_db:.1} dB",
             kind.display_name()
         );
 

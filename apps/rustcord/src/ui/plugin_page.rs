@@ -463,25 +463,22 @@ fn plugin_window(ctx: &egui::Context, t: &Theme, i: usize, e: &Entry, words: &[S
                 ui.add_space(8.0);
             }
             if e.meta.id == rencord::plugins::deep_noise_suppression::ID {
-                let status = voice::voice_cleanup_status();
-                let color = match &status {
-                    voice::VoiceCleanupState::Active { .. } => crate::voice_call::VOICE_GREEN,
-                    voice::VoiceCleanupState::Error(_) => t.danger,
-                    voice::VoiceCleanupState::Downloading { .. }
-                    | voice::VoiceCleanupState::Loading { .. }
-                    | voice::VoiceCleanupState::AutoSwitched { .. }
-                    | voice::VoiceCleanupState::Fallback { .. } => Color32::from_rgb(0xF0, 0xB2, 0x32),
-                    voice::VoiceCleanupState::Idle => t.text_muted,
+                let (badge, sev) = voice::combined_status_badge();
+                let color = match sev {
+                    3 => crate::voice_call::VOICE_GREEN,
+                    2 => t.danger,
+                    1 => Color32::from_rgb(0xF0, 0xB2, 0x32),
+                    _ => t.text_muted,
                 };
                 egui::Frame::none()
                     .fill(t.bg_secondary)
                     .rounding(4.0)
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(status.badge_text()).size(12.5).strong().color(color));
+                        ui.label(RichText::new(badge).size(12.5).strong().color(color));
                     });
-                if matches!(status, voice::VoiceCleanupState::Downloading { .. } | voice::VoiceCleanupState::Loading { .. }) {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                if sev == 1 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 }
                 ui.add_space(8.0);
             }

@@ -49,6 +49,7 @@ mod capture;
 mod congestion;
 mod crypto;
 mod deep_filter;
+mod dereverb;
 mod dpdfnet;
 mod echo;
 mod health;
@@ -59,6 +60,7 @@ mod mic_sound;
 mod mixer;
 mod limiter;
 mod effects;
+mod silero_vad;
 mod voice_cleanup;
 pub use effects::{VoiceEffects, set_voice_effects};
 pub use limiter::{set_volume_limit, volume_limit};
@@ -115,9 +117,15 @@ pub use deep_filter::{
 pub use dpdfnet::{
     DpdfModel, ORT_MINOR_VERSION, init_ort_from, set_dpdfnet_hooks,
 };
+pub use silero_vad::{
+    SILERO_FILENAME, SILERO_SHA256, SILERO_SIZE, SILERO_URL, set_silero_hook,
+};
 pub use voice_cleanup::{
-    PauseGateMode, VoiceCleanupConfig, VoiceCleanupState, raw_mic_bypass, set_raw_mic_bypass,
-    set_voice_cleanup, voice_cleanup, voice_cleanup_status,
+    CalibrationResult, CalibrationState, CleanupMeters, VoiceCleanupConfig, VoiceCleanupState,
+    VoiceRejection, calibrated_room_floor_db, calibrated_speech_db, calibration_state,
+    cancel_calibration, cleanup_meters, combined_status_badge, raw_mic_bypass,
+    set_calibration_markers, set_raw_mic_bypass, set_voice_cleanup, silero_vad_status,
+    start_calibration, voice_cleanup, voice_cleanup_status,
 };
 pub use mic_sound::{respect_self_mute, set_respect_self_mute};
 pub use settings::{

@@ -1528,6 +1528,17 @@ impl RustCord {
         crate::ui::sidebar::keep_selections(&app.ctx, &app.last_channel);
         crate::dpdfnet_download::register();
         app.restore_theme();
+        // Keep `voice.json` aligned with the enabled `deep_noise_suppression` plugin engine
+        // so a stale `"Standard"` entry never silently overrides DPDFNet on startup.
+        if let Some(opts) = app.deep_noise_suppression() {
+            if opts.enabled {
+                let want = crate::voice_call::NoiseSuppressionMode::from_plugin_engine(opts.engine);
+                if app.voice_ui.prefs.effective_noise_suppression() != want {
+                    app.voice_ui.prefs.set_noise_suppression_mode(want);
+                    app.voice_ui.changed();
+                }
+            }
+        }
         app.apply_audio_plugins();
         // The Spotify controller was an experiment before it became the
         // SpotifyControls plugin: whoever had it on keeps it.

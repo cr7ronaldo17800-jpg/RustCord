@@ -673,6 +673,14 @@ fn worker(
             if !loopback {
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
             }
+            // Live 4-stage diagnostic meters: Raw -> After DPDFNet -> Gate/VAD -> Final Output.
+            crate::voice_cleanup::store_meters(
+                raw_db,
+                processing.post_dpdf_db(),
+                processing.studio_gate_open(),
+                processing.vad_prob(),
+                level,
+            );
             // Live A/B Mic Test bypass: keep `processing` warm above so toggling Raw <->
             // Processed is instant with live Input vs Output meters, but play the raw mic.
             if loopback && crate::voice_cleanup::raw_mic_bypass() {
@@ -684,16 +692,23 @@ fn worker(
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
             let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
             // Push to Talk sends what the key is held for (its i16::MIN and i16::MAX stay
-            // as they are). Otherwise, with Voice Isolation, only speech opens the gate:
-            // above the input sensitivity, or above the gate's floor (-80) with
-            // automatic sensitivity. An open microphone (Studio) has no gate: everything
-            // goes out, in the mic test too.
+            // as they are). When the Studio AI pipeline's calibrated Close-Mic Gate +
+            // Silero VAD v5 is active, it owns gating cleanly instead of `-80 dBFS` auto.
             let ptt = !loopback && matches!(threshold, i16::MIN | i16::MAX);
-            let speech = if ptt { None } else { processing.isolation_speech() };
+            let studio_owned = !ptt && processing.studio_gate_active();
+            let speech = if ptt {
+                None
+            } else if studio_owned {
+                Some(processing.studio_gate_open())
+            } else {
+                processing.isolation_speech()
+            };
             let threshold = if ptt {
                 Some(threshold)
             } else if crate::settings::open_mic() {
                 None
+            } else if studio_owned {
+                Some(-90)
             } else if speech.is_some() && crate::settings::automatic_sensitivity() {
                 Some(-80)
             } else {

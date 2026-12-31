@@ -204,6 +204,11 @@ jobs:
           Invoke-WebRequest -Uri "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/dpdfnet2_48khz_hr.onnx" -OutFile $m2
           $m2Hash = (Get-FileHash -Path $m2 -Algorithm SHA256).Hash.ToLower()
           if ($m2Hash -ne "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b") { throw "DPDFNet-2 SHA-256 mismatch: $m2Hash" }
+          $silero = "$dir\silero_vad.onnx"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx" -OutFile $silero
+          $sileroHash = (Get-FileHash -Path $silero -Algorithm SHA256).Hash.ToLower()
+          if ($sileroHash -ne "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f") { throw "Silero VAD SHA-256 mismatch: $sileroHash" }
+          "RUSTCORD_SILERO_MODEL=$silero" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $speechPcm = "$dir\speech_48k_s16.pcm"
           try {
             powershell.exe -NoProfile -Command "Add-Type -AssemblyName System.Speech; `$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; `$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); `$fs = [System.IO.File]::Create('$speechPcm'); try { `$s.SetOutputToAudioStream(`$fs, `$fmt); `$s.Speak('Hello RustCord, testing real time neural noise suppression and speech preservation at forty eight kilohertz.'); } finally { `$s.Dispose(); `$fs.Dispose() }"

@@ -437,13 +437,23 @@ pub(crate) fn scale(samples: &mut [f32], gain: f32) {
 pub(crate) struct Processing {
     echo: Option<Box<crate::echo::Canceller>>,
     agc: Option<crate::agc::Agc>,
-    hpf: Option<crate::voice_cleanup::HighPass80>,
+    hpf: Option<crate::voice_cleanup::HighPass90>,
     sonora_ns: Option<Box<crate::deep_filter::SonoraNs>>,
     denoiser: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     deep_filter: Option<Box<crate::deep_filter::DeepFilterRunner>>,
     dpdf: Option<Box<crate::dpdfnet::DpdfRunner>>,
+    silero: Option<Box<crate::silero_vad::SileroRunner>>,
     pause_gate: Option<Box<crate::voice_cleanup::LookaheadPauseGate>>,
+    dereverb: Option<Box<crate::dereverb::DeReverb>>,
     studio_polish: Option<Box<crate::voice_cleanup::StudioPolish>>,
+    /// True when the Studio AI pipeline's calibrated Close-Mic Gate owns gating.
+    studio_gate_active: bool,
+    /// Latest verdict of the Studio Close-Mic Gate (OPEN = true, CLOSED = false).
+    studio_gate_open: bool,
+    /// Latest post-DPDFNet RMS (dBFS) for live meters and calibration wizard.
+    last_post_dpdf_db: f32,
+    /// Latest Silero VAD v5 speech probability (0.0..=1.0).
+    last_vad_prob: f32,
     /// Last non-neural cleanup status published (avoids locking the status mutex per frame).
     status_kind: u8,
     /// Whether the last frame can open the send gate (None when off / Standard).
@@ -483,13 +493,6 @@ impl Processing {
         } else {
             self.echo = None;
         }
-        // Before noise suppression, which handles soft speech badly.
-        let raised = if GAIN_CONTROL.load(Ordering::Acquire) {
-            self.agc.get_or_insert_default().apply(frame)
-        } else {
-            self.agc = None;
-            0.0
-        };
         let backend = active_noise_suppression();
         let cleanup = crate::voice_cleanup::voice_cleanup();
         let neural_pipeline = matches!(
@@ -498,24 +501,35 @@ impl Processing {
                 | NoiseSuppressionBackend::DpdfNet2
                 | NoiseSuppressionBackend::DeepNoiseSuppression
         );
-        // Stage 1: 80 Hz 2nd-order Butterworth high-pass rumble filter before neural inference.
+        // Stage 1: ALWAYS disable/bypass AGC whenever the AI Studio pipeline is active
+        // so room noise and distant voices are NEVER boosted up to full speaking level.
+        let raised = if !neural_pipeline && GAIN_CONTROL.load(Ordering::Acquire) {
+            self.agc.get_or_insert_default().apply(frame)
+        } else {
+            self.agc = None;
+            0.0
+        };
+        // Stage 2: 90 Hz 2nd-order Butterworth high-pass rumble filter before neural inference.
         if neural_pipeline {
             self.hpf.get_or_insert_default().apply(frame);
         } else {
             self.hpf = None;
         }
-        // Stage 2: Core AI denoiser (strictly mutually exclusive: never double-filter).
-        let mut ai_speech_hint: Option<bool> = None;
+        // Stage 3: Core AI denoiser (strictly mutually exclusive: never double-filter).
+        let mut voiced_fallback = false;
         match backend {
             NoiseSuppressionBackend::Off => {
                 self.sonora_ns = None;
                 self.denoiser = None;
                 self.deep_filter = None;
                 self.dpdf = None;
+                self.silero = None;
+                self.dereverb = None;
                 crate::deep_filter::set_idle_status();
                 if self.status_kind != 1 {
                     self.status_kind = 1;
                     crate::voice_cleanup::set_cleanup_state(crate::voice_cleanup::VoiceCleanupState::Idle);
+                    crate::voice_cleanup::set_vad_badge("");
                 }
                 self.reset_speech_tracking();
             }
@@ -524,6 +538,8 @@ impl Processing {
                 self.denoiser = None;
                 self.deep_filter = None;
                 self.dpdf = None;
+                self.silero = None;
+                self.dereverb = None;
                 crate::deep_filter::set_idle_status();
                 if self.status_kind != 2 {
                     self.status_kind = 2;
@@ -531,6 +547,7 @@ impl Processing {
                         engine: "WebRTC (sonora-ns)",
                         ms_per_frame: 0.0,
                     });
+                    crate::voice_cleanup::set_vad_badge("");
                 }
                 self.reset_speech_tracking();
                 self.sonora_ns.get_or_insert_default().apply(frame);
@@ -540,6 +557,8 @@ impl Processing {
                 self.sonora_ns = None;
                 self.deep_filter = None;
                 self.dpdf = None;
+                self.silero = None;
+                self.dereverb = None;
                 crate::deep_filter::set_idle_status();
                 if self.status_kind != 3 {
                     self.status_kind = 3;
@@ -547,6 +566,7 @@ impl Processing {
                         engine: "RNNoise",
                         ms_per_frame: 0.0,
                     });
+                    crate::voice_cleanup::set_vad_badge("");
                 }
                 self.apply_nnnoiseless(frame, raised);
             }
@@ -563,14 +583,14 @@ impl Processing {
                     Ok(Some(lsnr)) => {
                         self.denoiser = None;
                         let likely = lsnr >= 0.0;
-                        ai_speech_hint = Some(likely);
+                        voiced_fallback = likely && periodic && low > 0.25;
                         self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                     Ok(None) => {
                         // Model is still loading off-thread: use nnnoiseless alone.
                         let speech = self.run_nnnoiseless_hops(frame);
                         let likely = speech.is_finite() && speech >= 0.5;
-                        ai_speech_hint = Some(likely);
+                        voiced_fallback = likely && periodic && low > 0.25;
                         self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                     Err(_) => {
@@ -578,7 +598,7 @@ impl Processing {
                         *frame = backup;
                         let speech = self.run_nnnoiseless_hops(frame);
                         let likely = speech.is_finite() && speech >= 0.5;
-                        ai_speech_hint = Some(likely);
+                        voiced_fallback = likely && periodic && low > 0.25;
                         self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                 }
@@ -597,38 +617,72 @@ impl Processing {
                 };
                 let (above_floor, residual, crest, low, periodic) = self.measure_voice_frame(frame, raised);
                 let runner = self.dpdf.get_or_insert_default();
-                match runner.process(
-                    model,
-                    frame,
-                    cleanup.wet_dry,
-                    cleanup.pause_gate != crate::voice_cleanup::PauseGateMode::Off,
-                    cleanup.auto_downshift,
-                ) {
+                let hold = cleanup.rejection != crate::voice_cleanup::VoiceRejection::Off;
+                match runner.process(model, frame, cleanup.wet_dry, hold, cleanup.auto_downshift) {
                     Ok(Some(likely)) => {
-                        ai_speech_hint = Some(likely);
+                        voiced_fallback = likely && periodic && low > 0.20;
                         self.update_speech_verdict(likely, above_floor, residual, crest, low, periodic);
                     }
                     Ok(None) | Err(()) => {
                         // Downloading/loading or explicit error: never silently substitute RNNoise.
+                        voiced_fallback = above_floor && periodic && low > 0.25;
                         self.update_speech_verdict(above_floor, above_floor, residual, crest, low, periodic);
                     }
                 }
             }
         }
-        // Stage 3: Lookahead pause & far-voice gate ("Stay on My Voice").
+        // Measure exact post-DPDFNet level (for live meters & 5-second calibration wizard).
+        let post_dpdf_db = crate::activity::level_db(frame).max(-100.0);
+        self.last_post_dpdf_db = post_dpdf_db;
         if neural_pipeline {
-            self.pause_gate.get_or_insert_default().apply(
-                frame,
-                cleanup.pause_gate,
-                cleanup.far_voice_threshold_db,
-                ai_speech_hint,
-            );
-        } else {
-            self.pause_gate = None;
+            crate::voice_cleanup::feed_calibration_frame(post_dpdf_db);
         }
-        // Stage 4: Optional Studio Voice Polish (EQ + 3:1 soft-knee vocal compressor).
+        // Stage 4: Close-Mic & "My Voice Only" Isolation (Silero VAD v5 + 20 ms Lookahead Gate).
+        let mut gate_open = true;
+        if neural_pipeline && cleanup.rejection != crate::voice_cleanup::VoiceRejection::Off {
+            let vad = self.silero.get_or_insert_default();
+            let vad_prob = vad.process_frame(frame);
+            match vad.status() {
+                crate::silero_vad::VadStatus::Active => {
+                    crate::voice_cleanup::set_vad_badge("Silero VAD v5");
+                }
+                crate::silero_vad::VadStatus::Loading(msg) => {
+                    crate::voice_cleanup::set_vad_badge(msg);
+                }
+                crate::silero_vad::VadStatus::Error(err) => {
+                    crate::voice_cleanup::set_vad_badge(&format!("Error: Silero VAD: {err}"));
+                }
+                crate::silero_vad::VadStatus::Idle => {}
+            }
+            self.last_vad_prob = vad_prob.unwrap_or(vad.last_prob());
+            gate_open = self.pause_gate.get_or_insert_default().apply(
+                frame,
+                cleanup.rejection,
+                cleanup.close_mic_threshold_db,
+                vad_prob,
+                voiced_fallback,
+            );
+            self.studio_gate_active = true;
+            self.studio_gate_open = gate_open;
+        } else {
+            self.silero = None;
+            self.pause_gate = None;
+            self.studio_gate_active = false;
+            self.studio_gate_open = true;
+            self.last_vad_prob = 0.0;
+            if neural_pipeline {
+                crate::voice_cleanup::set_vad_badge("");
+            }
+        }
+        // Stage 5: Real-Time "Adobe Podcast" Studio Voice Engine (Gate-Aware!).
+        // Only processes/boosts while the Close-Mic Gate is OPEN so room noise never pumps.
+        if neural_pipeline && gate_open && cleanup.dereverb > 0.005 {
+            self.dereverb.get_or_insert_default().apply(frame, cleanup.dereverb);
+        } else if !neural_pipeline || cleanup.dereverb <= 0.005 {
+            self.dereverb = None;
+        }
         if neural_pipeline && cleanup.studio_polish {
-            self.studio_polish.get_or_insert_default().apply(frame);
+            self.studio_polish.get_or_insert_default().apply(frame, gate_open);
         } else {
             self.studio_polish = None;
         }
@@ -639,8 +693,8 @@ impl Processing {
                 *sample = crate::limiter::soft(*sample * boost);
             }
         }
-        // Final pre-Soundboard safety soft limiter (-1 dBFS) for the 4-stage pipeline.
-        // Soundboard Anywhere's injector runs strictly AFTER this function returns.
+        // Stage 7 (pre-Soundboard): Final true-peak safety soft limiter (-1.0 dBFS).
+        // Stage 6 (Soundboard Anywhere's injector) runs strictly AFTER this function returns.
         if neural_pipeline {
             for sample in frame.iter_mut() {
                 *sample = crate::voice_cleanup::soft_limit_minus_1db(*sample);
@@ -782,6 +836,26 @@ impl Processing {
     /// Use the processing state for this frame, even if the setting changed meanwhile.
     pub fn isolation_speech(&self) -> Option<bool> {
         self.speech
+    }
+
+    /// True when the Studio AI pipeline's calibrated Close-Mic Gate owns gating.
+    pub fn studio_gate_active(&self) -> bool {
+        self.studio_gate_active
+    }
+
+    /// Latest state of the Studio AI pipeline's Close-Mic Gate.
+    pub fn studio_gate_open(&self) -> bool {
+        self.studio_gate_open
+    }
+
+    /// Latest post-DPDFNet RMS level in dBFS.
+    pub fn post_dpdf_db(&self) -> f32 {
+        self.last_post_dpdf_db
+    }
+
+    /// Latest Silero VAD v5 probability (0.0..=1.0).
+    pub fn vad_prob(&self) -> f32 {
+        self.last_vad_prob
     }
 }
 

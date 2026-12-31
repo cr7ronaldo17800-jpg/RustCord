@@ -65,6 +65,7 @@ pub fn register() {
         Arc::new(preflight_and_init_ort),
         Arc::new(provision_assets),
     );
+    voice::set_silero_hook(Arc::new(provision_silero));
 }
 
 #[repr(C)]
@@ -471,6 +472,30 @@ fn provision_assets(model: DpdfModel, progress: &dyn Fn(u8, &str)) -> Result<(Pa
     let runtime = ensure_onnx_runtime(&cache_root, progress)?;
     let onnx = ensure_model(&cache_root, model, progress)?;
     Ok((runtime, onnx))
+}
+
+fn provision_silero(progress: &dyn Fn(u8, &str)) -> Result<(PathBuf, PathBuf), String> {
+    let cache_root = crate::paths::cache_dir()
+        .ok_or("RustCord cache directory is unavailable on this platform")?;
+    let runtime = ensure_onnx_runtime(&cache_root, progress)?;
+    let dir = cache_root.join("silero");
+    let path = dir.join(voice::SILERO_FILENAME);
+    if path.is_file() {
+        if sha256_file_hex(&path).is_ok_and(|h| h == voice::SILERO_SHA256) {
+            return Ok((runtime, path));
+        }
+        log::warn!("silero vad: cached {} failed SHA-256 check; re-downloading", path.display());
+        let _ = std::fs::remove_file(&path);
+    }
+    download_verified(
+        voice::SILERO_URL,
+        &path,
+        voice::SILERO_SIZE,
+        voice::SILERO_SHA256,
+        "Silero VAD v5",
+        progress,
+    )?;
+    Ok((runtime, path))
 }
 
 #[cfg(test)]
